@@ -1,0 +1,6 @@
+/* Scoped widget styles — prefix every selector with .mcopilot- to avoid
+   leaking into the host page. */
+.mcopilot-root {
+  all: initial;
+  font-family: system-ui, sans-serif;
+}

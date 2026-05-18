@@ -1,0 +1,128 @@
+version: "3.9"
+
+# ---------------------------------------------------------------------------
+# Maintainer's Copilot — local infrastructure
+#
+#   api          FastAPI modular monolith (this repo, built locally)
+#   postgres     pgvector-enabled PG16 (RAG vectors + app data)
+#   minio        S3-compatible blob storage
+#   vault        HashiCorp Vault, dev mode (root token in env)
+#   redis        Cache / session store
+#   phoenix      Arize Phoenix — OTel collector + LLM trace UI
+# ---------------------------------------------------------------------------
+
+services:
+  api:
+    build: .
+    container_name: copilot-api
+    env_file: .env
+    environment:
+      APP_ENV: dev
+      POSTGRES_HOST: postgres
+      MINIO_ENDPOINT: http://minio:9000
+      VAULT_ADDR: http://vault:8200
+      REDIS_HOST: redis
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://phoenix:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      vault:
+        condition: service_started
+      phoenix:
+        condition: service_started
+    ports:
+      - "8000:8000"
+    networks: [copilot-net]
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - ./app:/srv/app
+      - ./alembic.ini:/srv/alembic.ini
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: copilot-postgres
+    environment:
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U copilot -d copilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [copilot-net]
+
+  minio:
+    image: minio/minio:latest
+    container_name: copilot-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Console UI
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [copilot-net]
+
+  vault:
+    image: hashicorp/vault:latest
+    container_name: copilot-vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://0.0.0.0:8200
+    ports:
+      - "8200:8200"
+    command: server -dev
+    networks: [copilot-net]
+
+  redis:
+    image: redis:alpine
+    container_name: copilot-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks: [copilot-net]
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: copilot-phoenix
+    ports:
+      - "6006:6006"   # Phoenix UI
+      - "4317:4317"   # OTLP gRPC ingest
+    volumes:
+      - phoenix-data:/mnt/data
+    networks: [copilot-net]
+
+networks:
+  copilot-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  minio-data:
+  redis-data:
+  phoenix-data:
