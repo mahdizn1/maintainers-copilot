@@ -1,0 +1,7 @@
+Generic single-database configuration with an async dbapi.
+
+Maintainer's Copilot — Alembic environment.
+Pulls the DSN from app.core.config so the same settings that drive the
+runtime app also drive migrations. Never edit `sqlalchemy.url` in
+alembic.ini for real use; the placeholder there exists only to keep the
+CLI parser happy.
