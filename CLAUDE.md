@@ -53,14 +53,20 @@ Rules — apply them every time you write or review code:
    tool orchestration. They are the only layer allowed to combine
    repositories with infra adapters. Service methods raise domain
    exceptions (`app.core.exceptions`), never `HTTPException`.
+   **Services do NOT call `session.add` / `session.flush` / `session.execute`
+   directly** — that's repository territory. Services open the transaction
+   (`async with session.begin():`) and call repos inside it.
 
 3. **Repositories (`app/repositories/`)** own SQL. They return domain
    models, not ORM rows. They do **not**: raise HTTP errors, invalidate
    caches, publish events, or commit transactions (services own the
-   transaction boundary).
+   transaction boundary). When a repo needs the generated PK before the
+   transaction ends, call `session.flush()` — not `commit()`.
 
 4. **Domain models (`app/domain/`)** are Pydantic. They are deliberately
    separate from ORM models so storage can evolve without rippling.
+   Repositories convert ORM → domain at the boundary using
+   `Model.model_validate(row)` (the domain class has `from_attributes=True`).
 
 5. **Infra (`app/infra/`)** holds adapters for external systems. Nothing
    in `infra` knows about HTTP or about the business domain. New external
@@ -73,6 +79,22 @@ Rules — apply them every time you write or review code:
 
 When in doubt: **routers depend on services depend on repositories.** The
 arrows never reverse.
+
+### Smell test before opening an Edit
+
+Before writing into a file, ask: "is this file allowed to do what I'm
+about to write?"
+
+| You're about to write…                | Allowed in            |
+|---------------------------------------|-----------------------|
+| `session.add` / `session.flush`       | `repositories/` only  |
+| `async with session.begin():`         | `services/` only      |
+| `raise HTTPException(...)`            | `api/routers/` only   |
+| `raise <DomainError>(...)`            | services / repos / infra |
+| `httpx.AsyncClient(...).post(...)`    | `infra/` only         |
+| `import google.genai` / vendor SDK    | `infra/` only         |
+
+If the table says no, the change goes in a different file.
 
 ---
 
@@ -103,6 +125,30 @@ arrows never reverse.
   `user_id_hash`, `chat_id`, retrieval k, tool args (redacted).
 - Spans never carry raw prompts or responses — only redacted previews and
   hashes of the full payloads.
+
+### Logging
+
+- **structlog is the only logging API in app code.** Do not
+  `import logging` and call `logging.getLogger(__name__)` in a new file.
+  Use:
+  ```python
+  import structlog
+  logger = structlog.get_logger(__name__)
+  logger.info("memory_written", memory_id=str(memory.id), user_id=str(uid))
+  ```
+  The exception in the tree is `tests/test_redaction.py`, which uses
+  stdlib `logging` deliberately to exercise `RedactingFormatter`.
+- Prefer **event names + kwargs** over `%s`-formatted prose. The event
+  name is the cardinality-friendly identifier; kwargs become structured
+  fields (`memory_id=...`, `user_id=...`, `status=...`) in JSON output
+  and OTel span attributes. Positional `%s` still works (we're on top of
+  stdlib) but you're throwing away the structure.
+- Configuration lives in `app/infra/logging.py` and is wired in at
+  process startup (FastAPI lifespan, `model_server` import-time).
+  ConsoleRenderer in dev, JSONRenderer in staging/prod.
+- The redaction layer is chained into the pipeline twice — once as a
+  structlog processor (`_redact_event_dict`) and once on the final
+  rendered string (`RedactingProcessorFormatter`). Don't remove either.
 
 ### Security
 
@@ -174,13 +220,14 @@ When you take on a task, follow this loop:
 
 ## 5. Working norms (specific to this project)
 
-- This repo is **not yet a git repository** at the time of writing. If
-  the user asks for a commit and `git status` fails, offer to `git init`
-  first.
-- Day-by-day plan in the user's brief: today is **Day 1 — Infrastructure
-  and Scaffolding**. Resist the urge to write business logic; the
-  scaffold's job is to make Day 2 cheap.
-- Default LLM is `claude-opus-4-7`. If you suggest switching models,
-  record the reason in `docs/DECISIONS.md`.
+- Default LLM for the main ReAct loop is **`gemini-2.5-flash-lite`**
+  (configured via `app.infra.llm_provider.CopilotLLM.DEFAULT_MODEL`).
+  Model server uses `gemini-1.5-flash` for NER and `gemini-2.0-flash`
+  for summarization. If you suggest switching, record the reason in
+  `docs/DECISIONS.md`.
+- Python runs inside the **uv-managed `.venv/`** at the repo root. The
+  host Python is PEP 668-locked. Use `.venv/bin/python` or
+  `source .venv/bin/activate`; sync deps with
+  `uv pip install --python .venv/bin/python -e ".[dev]"`.
 - When you finish a task, leave the workspace runnable: `docker compose
-  up` should still succeed.
+  up` should still succeed, and `pytest -q` should be green.

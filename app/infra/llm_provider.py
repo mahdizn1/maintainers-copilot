@@ -14,10 +14,10 @@ into this class.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any
 
+import structlog
 from google import genai
 from google.genai import types
 
@@ -25,7 +25,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import UpstreamError
 from app.domain.chat import Message
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 # Hard-coded per architecture decision: gemini-2.5-flash-lite is the
 # default model for the main ReAct loop. Any change here needs an ADR
@@ -104,7 +104,7 @@ class CopilotLLM:
             )
         except Exception as exc:
             # Translate provider failures at the adapter boundary.
-            logger.exception("Gemini generate_content failed")
+            logger.exception("gemini_generate_failed", model=self._model)
             raise UpstreamError("LLM provider failed") from exc
 
     # ------------------------------------------------------------------

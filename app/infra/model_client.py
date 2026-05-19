@@ -15,10 +15,10 @@ string back to the LLM, which apologizes to the user. The API never
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Self
 
 import httpx
+import structlog
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ModelServerUnavailableError, ToolExecutionError
@@ -31,7 +31,7 @@ from app.domain.inference import (
     SummarizationResponse,
 )
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class ModelServerClient:
@@ -104,7 +104,9 @@ class ModelServerClient:
         except httpx.RequestError as exc:
             # Connect refused, DNS, timeout — server unreachable.
             logger.warning(
-                "Model server unreachable for %s: %s", path, exc.__class__.__name__
+                "model_server_unreachable",
+                path=path,
+                error_class=exc.__class__.__name__,
             )
             raise ModelServerUnavailableError(
                 f"Model server unreachable at {path}"
@@ -115,7 +117,9 @@ class ModelServerClient:
         except httpx.HTTPStatusError as exc:
             # Reached the server but the tool / route errored.
             logger.warning(
-                "Model server returned %s for %s", resp.status_code, path
+                "model_server_http_error",
+                path=path,
+                status=resp.status_code,
             )
             raise ToolExecutionError(
                 f"Tool {path} failed with status {resp.status_code}"

@@ -17,10 +17,10 @@ Rules enforced here:
 """
 from __future__ import annotations
 
-import logging
 import random
 from uuid import UUID
 
+import structlog
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +29,7 @@ from app.domain.enums import MemoryType
 from app.domain.memory import MemoryRead
 from app.repositories import audit_repo, memory_repo
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 # Matches `Memory.embedding` Vector(768) in app/db/models.py. If we change
 # embedding models we bump this AND ship an Alembic migration.
@@ -78,16 +78,16 @@ async def save_long_term_memory(
             # exits without raising.
     except SQLAlchemyError as exc:
         logger.exception(
-            "Failed to persist memory for user=%s memory_type=%s",
-            user_id,
-            memory_type,
+            "memory_write_failed",
+            user_id=str(user_id),
+            memory_type=memory_type.value,
         )
         raise UpstreamError("Failed to write memory") from exc
 
     logger.info(
-        "Wrote memory id=%s user=%s type=%s (with audit row)",
-        memory.id,
-        user_id,
-        memory_type.value,
+        "memory_written",
+        memory_id=str(memory.id),
+        user_id=str(user_id),
+        memory_type=memory_type.value,
     )
     return memory

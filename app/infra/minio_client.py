@@ -5,16 +5,16 @@ Construct one instance per process and inject it into services.
 """
 from __future__ import annotations
 
-import logging
 from urllib.parse import urlparse
 
+import structlog
 from minio import Minio
 from minio.error import S3Error
 
 from app.core.config import Settings
 from app.core.exceptions import UpstreamError
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class MinioClient:
@@ -44,12 +44,12 @@ class MinioClient:
         try:
             if not self._client.bucket_exists(target):
                 self._client.make_bucket(target)
-                logger.info("Created MinIO bucket %s", target)
+                logger.info("minio_bucket_created", bucket=target)
         except S3Error as exc:
-            logger.exception("MinIO bucket check failed for %s", target)
+            logger.exception("minio_bucket_check_failed", bucket=target)
             raise UpstreamError(f"MinIO unavailable: {exc.code}") from exc
         except Exception as exc:
-            logger.exception("Unexpected MinIO failure")
+            logger.exception("minio_unexpected_failure")
             raise UpstreamError("MinIO unavailable") from exc
 
     def healthcheck(self) -> bool:
@@ -58,5 +58,5 @@ class MinioClient:
             self._client.list_buckets()
             return True
         except Exception:
-            logger.exception("MinIO healthcheck failed")
+            logger.exception("minio_healthcheck_failed")
             return False
