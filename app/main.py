@@ -9,11 +9,13 @@ Responsibilities:
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routers import auth as auth_router
 from app.api.routers import chat as chat_router
@@ -46,6 +48,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.redis.close()
 
 
+class RequestIDMiddleware(BaseHTTPMiddleware):
+    """Stamp every request with a UUID. Operators correlate logs <-> errors.
+
+    The id lives on `request.state.request_id` and is echoed back on the
+    `X-Request-ID` response header.
+    """
+
+    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
+        request.state.request_id = str(uuid.uuid4())
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Maintainer's Copilot",
@@ -53,16 +69,33 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(RequestIDMiddleware)
+
     app.include_router(auth_router.router)
     app.include_router(chat_router.router)
     app.include_router(widget_router.router)
 
     @app.exception_handler(CopilotError)
-    async def handle_domain_error(_: Request, exc: CopilotError) -> JSONResponse:
-        # Never leak the raw exception message — only the curated public_message.
+    async def handle_domain_error(request: Request, exc: CopilotError) -> JSONResponse:
+        # Full trace stays server-side. Clients see only the curated
+        # public_message + a request_id they can quote in a support ticket.
+        request_id = getattr(request.state, "request_id", None)
+        logger.exception(
+            "CopilotError %s on %s %s (request_id=%s)",
+            exc.code,
+            request.method,
+            request.url.path,
+            request_id,
+        )
         return JSONResponse(
             status_code=exc.status_code,
-            content={"error": {"code": exc.code, "message": exc.public_message}},
+            content={
+                "error": {
+                    "code": exc.code,
+                    "message": exc.public_message,
+                    "request_id": request_id,
+                }
+            },
         )
 
     @app.get("/health")

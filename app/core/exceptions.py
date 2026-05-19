@@ -54,3 +54,29 @@ class UpstreamError(CopilotError):
     status_code = 502
     code = "upstream_error"
     public_message = "An upstream dependency is unavailable."
+
+
+class ModelServerUnavailableError(CopilotError):
+    """The model_server (classifier / NER / summarizer) is unreachable.
+
+    Raised by `app.infra.model_client` when the HTTP call fails at the
+    transport layer (timeout, DNS, connection refused). The agent loop
+    catches this, returns a graceful string to the LLM, and the LLM
+    apologizes to the user instead of the API 500'ing.
+    """
+
+    status_code = 503
+    code = "model_server_unavailable"
+    public_message = "Model server is temporarily unavailable."
+
+
+class ToolExecutionError(CopilotError):
+    """A tool reached the model_server but the tool itself failed.
+
+    Distinct from `ModelServerUnavailableError` so the agent can choose
+    different fallback copy: "tool errored" vs "service down".
+    """
+
+    status_code = 502
+    code = "tool_execution_error"
+    public_message = "A tool failed to execute."

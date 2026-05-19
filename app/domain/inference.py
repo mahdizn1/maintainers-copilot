@@ -21,6 +21,10 @@ class ExtractedEntity(BaseModel):
     value: str
 
 
+class NERRequest(BaseModel):
+    text: str
+
+
 class NERResponse(BaseModel):
     entities: list[ExtractedEntity]
 
