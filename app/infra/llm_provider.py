@@ -107,6 +107,35 @@ class CopilotLLM:
             logger.exception("gemini_generate_failed", model=self._model)
             raise UpstreamError("LLM provider failed") from exc
 
+    async def generate_with_contents(
+        self,
+        system_prompt: str,
+        contents: list[types.Content],
+        tools: list[types.Tool] | None = None,
+        temperature: float = 0.2,
+    ) -> types.GenerateContentResponse:
+        """ReAct-style call. Caller manages the `contents` list across turns.
+
+        Unlike `generate_chat_response`, this method does not convert
+        domain `Message` objects — the caller has already built the
+        full `Content` sequence including any `function_call` and
+        `function_response` parts. Use this from `chat_service`'s loop.
+        """
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=temperature,
+            tools=tools,
+        )
+        try:
+            return await self._client.aio.models.generate_content(
+                model=self._model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            logger.exception("gemini_generate_failed", model=self._model)
+            raise UpstreamError("LLM provider failed") from exc
+
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------

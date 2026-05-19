@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from typing import Any
-from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 
 class Message(BaseModel):
-    """One turn in the LLM conversation. Mirrors the tool-calling shape."""
+    """One turn in the LLM conversation. Mirrors the tool-calling shape.
+
+    Persisted to Redis by `ShortTermMemoryManager.append_messages`.
+    """
 
     role: str = Field(..., pattern=r"^(user|assistant|system|tool)$")
     content: str
@@ -17,12 +19,9 @@ class Message(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    conversation_id: str | None = None
+    conversation_id: str
     message: str
-    widget_id: UUID | None = None
 
 
 class ChatResponse(BaseModel):
-    conversation_id: str
-    reply: str
-    tools_used: list[str] = Field(default_factory=list)
+    response: str
