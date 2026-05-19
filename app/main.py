@@ -8,11 +8,11 @@ Responsibilities:
 """
 from __future__ import annotations
 
-import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -22,18 +22,20 @@ from app.api.routers import chat as chat_router
 from app.api.routers import widget_config as widget_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import CopilotError
+from app.infra.logging import configure_logging
 from app.infra.minio_client import MinioClient
 from app.infra.redis_client import RedisClient
 from app.infra.tracing import configure_tracing
 from app.infra.vault_client import VaultClient
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Wire up infra connectors and tracing for the lifetime of the process."""
     settings: Settings = get_settings()
+    configure_logging(settings)
     configure_tracing(settings)
 
     app.state.settings = settings
@@ -41,7 +43,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.minio = MinioClient(settings)
     app.state.redis = RedisClient(settings)
 
-    logger.info("Maintainer's Copilot started in %s mode", settings.app_env)
+    logger.info("startup", env=settings.app_env, model=settings.llm_model)
     try:
         yield
     finally:
@@ -81,11 +83,11 @@ def create_app() -> FastAPI:
         # public_message + a request_id they can quote in a support ticket.
         request_id = getattr(request.state, "request_id", None)
         logger.exception(
-            "CopilotError %s on %s %s (request_id=%s)",
-            exc.code,
-            request.method,
-            request.url.path,
-            request_id,
+            "copilot_error",
+            code=exc.code,
+            method=request.method,
+            path=request.url.path,
+            request_id=request_id,
         )
         return JSONResponse(
             status_code=exc.status_code,

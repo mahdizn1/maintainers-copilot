@@ -11,15 +11,15 @@ Architectural rules being enforced here:
 from __future__ import annotations
 
 import json
-import logging
 
+import structlog
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.exceptions import UpstreamError
 from app.domain.chat import Message
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 # 4 hours — a typical maintainer "triage session". After this window the
 # context is stale anyway; better to start fresh than to feed a 6h-old
@@ -48,7 +48,7 @@ class ShortTermMemoryManager:
         try:
             raw = await self._redis.get(_key(conversation_id))
         except RedisError as exc:
-            logger.exception("Redis GET failed for conversation %s", conversation_id)
+            logger.exception("redis_get_failed", conversation_id=conversation_id)
             raise UpstreamError("Redis read failed") from exc
 
         if raw is None:
@@ -58,8 +58,8 @@ class ShortTermMemoryManager:
             data = json.loads(raw)
         except json.JSONDecodeError:
             logger.exception(
-                "Corrupt JSON in conversation %s — returning empty history",
-                conversation_id,
+                "conversation_json_corrupt",
+                conversation_id=conversation_id,
             )
             return []
 
@@ -86,7 +86,7 @@ class ShortTermMemoryManager:
                 ex=CONVERSATION_TTL_SECONDS,
             )
         except RedisError as exc:
-            logger.exception("Redis SET failed for conversation %s", conversation_id)
+            logger.exception("redis_set_failed", conversation_id=conversation_id)
             raise UpstreamError("Redis write failed") from exc
 
         return history
@@ -96,7 +96,7 @@ class ShortTermMemoryManager:
         try:
             await self._redis.delete(_key(conversation_id))
         except RedisError as exc:
-            logger.exception("Redis DEL failed for conversation %s", conversation_id)
+            logger.exception("redis_del_failed", conversation_id=conversation_id)
             raise UpstreamError("Redis delete failed") from exc
 
     # ------------------------------------------------------------------
@@ -112,10 +112,10 @@ class ShortTermMemoryManager:
         being recalled.
         """
         if not isinstance(data, list):
-            logger.warning("Stored conversation is not a list (got %s)", type(data))
+            logger.warning("conversation_shape_invalid", got=type(data).__name__)
             return
         for entry in data:
             try:
                 yield Message.model_validate(entry).model_dump()
             except Exception:
-                logger.warning("Dropping malformed message entry: %r", entry)
+                logger.warning("conversation_entry_dropped", entry=repr(entry))

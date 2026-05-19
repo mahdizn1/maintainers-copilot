@@ -12,9 +12,9 @@ in one place — model_server and the API can never drift apart.
 from __future__ import annotations
 
 import asyncio
-import logging
 import random
 
+import structlog
 from fastapi import FastAPI, HTTPException
 from google import genai
 from google.genai import types
@@ -29,10 +29,12 @@ from app.domain.inference import (
     SummarizationRequest,
     SummarizationResponse,
 )
-
-logger = logging.getLogger(__name__)
+from app.infra.logging import configure_logging
 
 _settings = get_settings()
+configure_logging(_settings)
+
+logger = structlog.get_logger(__name__)
 _genai_client: genai.Client | None = None
 
 
@@ -72,7 +74,7 @@ async def classify(req: ClassificationRequest) -> ClassificationResponse:
     await asyncio.sleep(random.uniform(0.05, 0.25))
     label = random.choice(list(IssueLabel))
     confidence = round(random.uniform(0.70, 0.99), 2)
-    logger.info("classify -> label=%s confidence=%s", label, confidence)
+    logger.info("classify_done", label=label.value, confidence=confidence)
     return ClassificationResponse(label=label, confidence=confidence)
 
 
@@ -100,7 +102,7 @@ async def ner(req: NERRequest) -> NERResponse:
             ),
         )
     except Exception as exc:
-        logger.exception("Gemini NER call failed")
+        logger.exception("gemini_ner_failed")
         raise HTTPException(status_code=502, detail="NER provider failed") from exc
 
     parsed = getattr(response, "parsed", None)
@@ -132,7 +134,7 @@ async def summarize(req: SummarizationRequest) -> SummarizationResponse:
             contents=prompt,
         )
     except Exception as exc:
-        logger.exception("Gemini summarization call failed")
+        logger.exception("gemini_summarize_failed")
         raise HTTPException(
             status_code=502, detail="Summarization provider failed"
         ) from exc

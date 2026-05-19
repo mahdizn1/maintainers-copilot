@@ -10,16 +10,16 @@ tokens — the constructor is the seam where that swap happens.
 """
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import hvac
+import structlog
 from hvac.exceptions import InvalidPath, VaultError
 
 from app.core.config import Settings
 from app.core.exceptions import UpstreamError
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class VaultClient:
@@ -35,7 +35,7 @@ class VaultClient:
             if not self._client.is_authenticated():
                 raise UpstreamError("Vault token rejected at startup")
         except VaultError as exc:
-            logger.exception("Vault initialization failed")
+            logger.exception("vault_init_failed")
             raise UpstreamError("Vault unavailable") from exc
 
     @property
@@ -52,15 +52,15 @@ class VaultClient:
             )
             return resp["data"]["data"]
         except InvalidPath as exc:
-            logger.warning("Vault secret not found at %s", path)
+            logger.warning("vault_secret_missing", path=path)
             raise UpstreamError(f"Secret '{path}' not found") from exc
         except VaultError as exc:
-            logger.exception("Vault read failed for %s", path)
+            logger.exception("vault_read_failed", path=path)
             raise UpstreamError("Vault read failed") from exc
 
     def healthcheck(self) -> bool:
         try:
             return bool(self._client.sys.read_health_status(method="GET"))
         except Exception:
-            logger.exception("Vault healthcheck failed")
+            logger.exception("vault_healthcheck_failed")
             return False

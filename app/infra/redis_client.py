@@ -6,15 +6,14 @@ coroutines and uses an internal connection pool.
 """
 from __future__ import annotations
 
-import logging
-
+import structlog
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import UpstreamError
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 class RedisClient:
@@ -37,14 +36,14 @@ class RedisClient:
         try:
             return await self._client.ping()
         except RedisError:
-            logger.exception("Redis ping failed")
+            logger.exception("redis_ping_failed")
             return False
 
     async def close(self) -> None:
         try:
             await self._client.aclose()
         except RedisError as exc:
-            logger.exception("Redis close failed")
+            logger.exception("redis_close_failed")
             raise UpstreamError("Redis shutdown error") from exc
 
 
@@ -83,6 +82,6 @@ async def close_redis_client() -> None:
         try:
             await _client_singleton.aclose()
         except RedisError:
-            logger.exception("Redis close failed during shutdown")
+            logger.exception("redis_close_failed_during_shutdown")
         finally:
             _client_singleton = None
