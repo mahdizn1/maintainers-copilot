@@ -26,3 +26,14 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8)
     role: UserRole = UserRole.USER
+
+
+class UserInDB(UserRead):
+    """Internal shape used by the auth flow only.
+
+    Carries `hashed_password` because the auth service needs it to
+    verify credentials. NEVER return this directly from an HTTP
+    endpoint — convert to `UserRead` first.
+    """
+
+    hashed_password: str
