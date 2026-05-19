@@ -21,7 +21,7 @@ from app.api.routers import auth as auth_router
 from app.api.routers import chat as chat_router
 from app.api.routers import widget_config as widget_router
 from app.core.config import Settings, get_settings
-from app.core.exceptions import CopilotError
+from app.core.exceptions import CopilotError, UpstreamError
 from app.infra.llm_provider import CopilotLLM, load_system_prompt
 from app.infra.logging import configure_logging
 from app.infra.minio_client import MinioClient
@@ -36,6 +36,39 @@ from app.infra.tracing import (
 from app.infra.vault_client import VaultClient
 
 logger = structlog.get_logger(__name__)
+
+
+def _resolve_jwt_secret(settings: Settings, vault: VaultClient) -> str:
+    """Pull the JWT signing key from Vault, fall back to `Settings.jwt_secret`.
+
+    Production should always populate Vault at `secret/<vault_jwt_path>`
+    with a `signing_key` field. The env-var fallback exists so the dev
+    loop (where Vault dev-mode starts empty) is tractable. We refuse to
+    start if neither source returns a usable value — a missing JWT
+    secret is a startup failure, not something to paper over.
+    """
+    try:
+        data = vault.read_secret(settings.vault_jwt_path)
+        signing_key = data.get("signing_key")
+        if isinstance(signing_key, str) and signing_key:
+            logger.info("jwt_secret_loaded_from_vault", path=settings.vault_jwt_path)
+            return signing_key
+    except UpstreamError:
+        # Path missing or Vault unreachable — try env fallback before failing.
+        logger.info(
+            "jwt_secret_vault_miss_using_env_fallback",
+            path=settings.vault_jwt_path,
+        )
+
+    if settings.jwt_secret:
+        logger.info("jwt_secret_loaded_from_env")
+        return settings.jwt_secret
+
+    raise UpstreamError(
+        "JWT signing secret not configured. Populate Vault at "
+        f"'{settings.vault_jwt_path}' (field: signing_key) or set "
+        "JWT_SECRET in the environment."
+    )
 
 
 @asynccontextmanager
@@ -60,6 +93,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.llm = CopilotLLM(settings)
     app.state.model_client = ModelServerClient(settings)
     app.state.system_prompt = load_system_prompt()
+    app.state.jwt_secret = _resolve_jwt_secret(settings, app.state.vault)
 
     logger.info("startup", env=settings.app_env, model=settings.llm_model)
     try:

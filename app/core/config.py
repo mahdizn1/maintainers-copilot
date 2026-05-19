@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     model_server_url: str = "http://model_server:8001"
     model_server_timeout_seconds: float = 30.0
 
+    # ---- JWT auth ----
+    # `jwt_secret` is the *fallback* — production must populate this via
+    # Vault. The lifespan tries `secret/maintainers-copilot/jwt` first
+    # (field: `signing_key`) and only falls back to this value if the
+    # Vault read returns nothing. Per CLAUDE.md §3 (Security).
+    jwt_secret: str | None = None
+    jwt_algorithm: str = "HS256"
+    jwt_access_token_ttl_minutes: int = 30
+    vault_jwt_path: str = "maintainers-copilot/jwt"
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

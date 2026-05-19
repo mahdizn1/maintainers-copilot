@@ -8,6 +8,7 @@ Re-exports are flat so callers can write
 `from app.domain import UserRead` instead of digging into submodules.
 """
 from app.domain.audit import AuditLogCreate, AuditLogRead
+from app.domain.auth import LoginRequest, RegisterRequest, Token
 from app.domain.chat import ChatRequest, ChatResponse, Message
 from app.domain.enums import IssueLabel, MemoryType, UserRole
 from app.domain.inference import (
@@ -20,7 +21,7 @@ from app.domain.inference import (
     SummarizationResponse,
 )
 from app.domain.memory import MemoryRead
-from app.domain.users import UserCreate, UserRead
+from app.domain.users import UserCreate, UserInDB, UserRead
 from app.domain.widget import (
     WidgetConfigBase,
     WidgetConfigCreate,
@@ -37,14 +38,18 @@ __all__ = [
     "ClassificationResponse",
     "ExtractedEntity",
     "IssueLabel",
+    "LoginRequest",
     "MemoryRead",
     "MemoryType",
     "Message",
     "NERRequest",
     "NERResponse",
+    "RegisterRequest",
     "SummarizationRequest",
     "SummarizationResponse",
+    "Token",
     "UserCreate",
+    "UserInDB",
     "UserRead",
     "UserRole",
     "WidgetConfigBase",
