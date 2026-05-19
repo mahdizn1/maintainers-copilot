@@ -57,28 +57,30 @@ async def save_long_term_memory(
 ) -> MemoryRead:
     """Persist a memory + audit row atomically.
 
-    Caller passes a session that is NOT already inside a transaction.
-    We open one here so the INSERT pair is all-or-nothing.
+    The session is request-scoped and already inside a transaction
+    (opened by `get_db`). We do NOT open another — that would raise
+    `InvalidRequestError`. Atomicity is provided by the outer
+    transaction: if either INSERT raises, the surrounding
+    `async with session.begin()` in `get_db` rolls the whole request
+    back, so a memory row without an audit row (or vice versa) is
+    impossible.
     """
     embedding = compute_embedding(content)
 
     try:
-        async with session.begin():
-            memory = await memory_repo.create(
-                session,
-                user_id=user_id,
-                memory_type=memory_type,
-                content=content,
-                embedding=embedding,
-            )
-            await audit_repo.create(
-                session,
-                actor="system",
-                action="WRITE_MEMORY",
-                target=str(memory.id),
-            )
-            # Commit happens automatically when the `async with` block
-            # exits without raising.
+        memory = await memory_repo.create(
+            session,
+            user_id=user_id,
+            memory_type=memory_type,
+            content=content,
+            embedding=embedding,
+        )
+        await audit_repo.create(
+            session,
+            actor="system",
+            action="WRITE_MEMORY",
+            target=str(memory.id),
+        )
     except SQLAlchemyError as exc:
         logger.exception(
             "memory_write_failed",
