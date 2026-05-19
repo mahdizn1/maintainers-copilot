@@ -189,7 +189,7 @@ class ChatService:
             system_prompt = f"{self._base_system_prompt}\n\n{retrieved}"
 
         # 2. Short-term history + the new user turn.
-        history_dicts = await self._short_term.get_history(conversation_id)
+        history_dicts = await self._short_term.get_history(user_id, conversation_id)
         contents: list[types.Content] = self._history_to_contents(history_dicts)
         contents.append(
             types.Content(
@@ -245,6 +245,7 @@ class ChatService:
 
         # 4. Persist user + assistant turns (refreshes the 4h TTL).
         await self._short_term.append_messages(
+            user_id,
             conversation_id,
             [
                 {"role": "user", "content": user_message},
