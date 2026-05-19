@@ -36,19 +36,23 @@ async def register(
     email: str,
     password: str,
 ) -> UserRead:
-    """Create a user + audit row atomically. Idempotent on email collision."""
+    """Create a user + audit row atomically.
+
+    The session is request-scoped and already inside a transaction
+    opened by `get_db`. Both INSERTs ride on it; if either raises, the
+    outer transaction rolls back and neither row persists.
+    """
     hashed = hash_password(password)
     try:
-        async with session.begin():
-            user = await user_repo.create(
-                session, email=email, hashed_password=hashed
-            )
-            await audit_repo.create(
-                session,
-                actor="system",
-                action="REGISTER_USER",
-                target=str(user.id),
-            )
+        user = await user_repo.create(
+            session, email=email, hashed_password=hashed
+        )
+        await audit_repo.create(
+            session,
+            actor="system",
+            action="REGISTER_USER",
+            target=str(user.id),
+        )
     except IntegrityError as exc:
         # Unique constraint on email — the user is trying to re-register.
         logger.info("register_email_collision", email_hash=_hash_email(email))

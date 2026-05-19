@@ -35,13 +35,17 @@ async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:
-    """FastAPI dependency. Yields a session; the caller owns the transaction.
+    """FastAPI dependency. Yields a request-scoped session inside a transaction.
 
-    Repositories never commit — services wrap multi-step work in
-    `async with session.begin():` and own the transaction boundary.
+    One transaction per HTTP request. On clean return, it commits; on any
+    raised exception, it rolls back. Services and repositories must NOT
+    call `session.begin()` themselves — that would attempt to nest a
+    second transaction on the same session and raise InvalidRequestError.
+
+    For fine-grained atomicity within a request (e.g. "this audit row
+    must roll back if its companion fails"), use `session.begin_nested()`
+    inside the service.
     """
     async with async_session_factory() as session:
-        try:
+        async with session.begin():
             yield session
-        finally:
-            await session.close()
