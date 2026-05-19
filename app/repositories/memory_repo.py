@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Memory
@@ -40,3 +41,26 @@ async def create(
     session.add(row)
     await session.flush()
     return MemoryRead.model_validate(row)
+
+
+async def search_by_embedding(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    query_vec: list[float],
+    limit: int = 2,
+) -> list[MemoryRead]:
+    """Top-`limit` memories for `user_id`, ordered by cosine distance.
+
+    Cosine distance comes from pgvector — `Vector.cosine_distance(...)`
+    compiles to the `<=>` operator on the `embedding` column. Lower
+    distance = more similar.
+    """
+    stmt = (
+        select(Memory)
+        .where(Memory.user_id == user_id)
+        .order_by(Memory.embedding.cosine_distance(query_vec))
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return [MemoryRead.model_validate(row) for row in result.scalars()]

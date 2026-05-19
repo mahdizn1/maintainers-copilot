@@ -22,9 +22,11 @@ from app.api.routers import chat as chat_router
 from app.api.routers import widget_config as widget_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import CopilotError
+from app.infra.llm_provider import CopilotLLM, load_system_prompt
 from app.infra.logging import configure_logging
 from app.infra.minio_client import MinioClient
-from app.infra.redis_client import RedisClient
+from app.infra.model_client import ModelServerClient
+from app.infra.redis_client import RedisClient, close_redis_client
 from app.infra.tracing import configure_tracing
 from app.infra.vault_client import VaultClient
 
@@ -42,12 +44,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.vault = VaultClient(settings)
     app.state.minio = MinioClient(settings)
     app.state.redis = RedisClient(settings)
+    app.state.llm = CopilotLLM(settings)
+    app.state.model_client = ModelServerClient(settings)
+    app.state.system_prompt = load_system_prompt()
 
     logger.info("startup", env=settings.app_env, model=settings.llm_model)
     try:
         yield
     finally:
+        await app.state.model_client.aclose()
         await app.state.redis.close()
+        await close_redis_client()
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
@@ -74,7 +81,7 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestIDMiddleware)
 
     app.include_router(auth_router.router)
-    app.include_router(chat_router.router)
+    app.include_router(chat_router.router, prefix="/api/chat")
     app.include_router(widget_router.router)
 
     @app.exception_handler(CopilotError)

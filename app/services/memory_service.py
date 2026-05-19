@@ -36,11 +36,14 @@ logger = structlog.get_logger(__name__)
 EMBEDDING_DIM: int = 768
 
 
-def _compute_embedding(content: str) -> list[float]:
+def compute_embedding(content: str) -> list[float]:
     """Mock embedding. Replace with a real model call when RAG lands.
 
     Seeded by the content so identical text yields the same vector in
-    tests — but pseudo-distributed enough to be a useful stub.
+    tests — but pseudo-distributed enough to be a useful stub. Note:
+    Python's `hash()` is salted per-process, so the same input across
+    different processes yields *different* vectors. That's fine for the
+    mock; the real embedder will be deterministic.
     """
     rng = random.Random(hash(content) & 0xFFFFFFFF)
     return [rng.random() for _ in range(EMBEDDING_DIM)]
@@ -57,7 +60,7 @@ async def save_long_term_memory(
     Caller passes a session that is NOT already inside a transaction.
     We open one here so the INSERT pair is all-or-nothing.
     """
-    embedding = _compute_embedding(content)
+    embedding = compute_embedding(content)
 
     try:
         async with session.begin():
@@ -91,3 +94,26 @@ async def save_long_term_memory(
         memory_type=memory_type.value,
     )
     return memory
+
+
+async def retrieve_relevant_memories(
+    session: AsyncSession,
+    user_id: UUID,
+    query: str,
+    limit: int = 2,
+) -> str:
+    """Top-`limit` memories for the user, formatted as a system-prompt fragment.
+
+    Returns the empty string when no rows exist so callers can safely do
+    `f"{base_prompt}\\n\\n{retrieved}"` without checking length.
+    """
+    rows = await memory_repo.search_by_embedding(
+        session,
+        user_id=user_id,
+        query_vec=compute_embedding(query),
+        limit=limit,
+    )
+    if not rows:
+        return ""
+    bullets = "\n".join(f"- {m.content}" for m in rows)
+    return f"Relevant Past Facts:\n{bullets}"
