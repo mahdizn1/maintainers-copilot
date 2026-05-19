@@ -27,7 +27,12 @@ from app.infra.logging import configure_logging
 from app.infra.minio_client import MinioClient
 from app.infra.model_client import ModelServerClient
 from app.infra.redis_client import RedisClient, close_redis_client
-from app.infra.tracing import configure_tracing
+from app.infra.tracing import (
+    configure_tracing,
+    instrument_app,
+    instrument_engine,
+    shutdown_tracing,
+)
 from app.infra.vault_client import VaultClient
 
 logger = structlog.get_logger(__name__)
@@ -39,6 +44,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = get_settings()
     configure_logging(settings)
     configure_tracing(settings)
+
+    # Per-instance instrumentation must happen AFTER configure_tracing
+    # (so spans land on the configured provider) and BEFORE we start
+    # serving requests. Both calls are idempotent.
+    instrument_app(app)
+    from app.db.session import engine as _db_engine  # local import: avoids
+    # eager DB engine creation when this module is imported for tests.
+    instrument_engine(_db_engine.sync_engine)
 
     app.state.settings = settings
     app.state.vault = VaultClient(settings)
@@ -55,6 +68,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.model_client.aclose()
         await app.state.redis.close()
         await close_redis_client()
+        shutdown_tracing()
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
