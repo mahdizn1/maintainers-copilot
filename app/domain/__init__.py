@@ -19,6 +19,7 @@ from app.domain.inference import (
     SummarizationRequest,
     SummarizationResponse,
 )
+from app.domain.memory import MemoryRead
 from app.domain.users import UserCreate, UserRead
 from app.domain.widget import (
     WidgetConfigBase,
@@ -36,6 +37,7 @@ __all__ = [
     "ClassificationResponse",
     "ExtractedEntity",
     "IssueLabel",
+    "MemoryRead",
     "MemoryType",
     "Message",
     "NERRequest",
