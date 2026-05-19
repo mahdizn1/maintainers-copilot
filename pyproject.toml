@@ -19,6 +19,7 @@ dependencies = [
     "opentelemetry-sdk>=1.27",
     "opentelemetry-exporter-otlp>=1.27",
     "arize-phoenix-otel>=0.6",
+    "google-genai>=0.7",
 ]
 
 [project.optional-dependencies]

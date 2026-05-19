@@ -75,9 +75,14 @@ class Settings(BaseSettings):
     phoenix_project_name: str = "maintainers-copilot"
 
     # ---- LLM ----
-    llm_provider: Literal["anthropic", "openai"] = "anthropic"
-    llm_model: str = "claude-opus-4-7"
+    llm_provider: Literal["anthropic", "openai", "google"] = "google"
+    llm_model: str = "gemini-2.5-flash-lite"
     llm_api_key: str | None = None
+    gemini_api_key: str | None = None
+
+    # ---- Model server (separate FastAPI process) ----
+    model_server_url: str = "http://model_server:8001"
+    model_server_timeout_seconds: float = 30.0
 
 
 @lru_cache(maxsize=1)
