@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ---------------------------------------------------------------------------
 # Maintainer's Copilot — local infrastructure
 #
@@ -23,6 +21,7 @@ services:
       VAULT_ADDR: http://vault:8200
       REDIS_HOST: redis
       OTEL_EXPORTER_OTLP_ENDPOINT: http://phoenix:4317
+      MODEL_SERVER_URL: http://model_server:8001
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,8 +30,10 @@ services:
       minio:
         condition: service_healthy
       vault:
-        condition: service_started
+        condition: service_healthy
       phoenix:
+        condition: service_started
+      model_server:
         condition: service_started
     ports:
       - "8000:8000"
@@ -40,7 +41,27 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
       - ./app:/srv/app
+      - ./prompts:/srv/prompts
       - ./alembic.ini:/srv/alembic.ini
+      - ./alembic:/srv/alembic
+
+  model_server:
+    build: .
+    container_name: copilot-model-server
+    env_file: .env
+    environment:
+      APP_ENV: dev
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://phoenix:4317
+    # No host port published — only `api` reaches it via the
+    # copilot-net DNS name `model_server`. Avoids colliding with
+    # other dev stacks on the same machine.
+    expose:
+      - "8001"
+    networks: [copilot-net]
+    command: uvicorn model_server.main:app --host 0.0.0.0 --port 8001
+    volumes:
+      - ./model_server:/srv/model_server
+      - ./app:/srv/app
 
   postgres:
     image: pgvector/pgvector:pg16
@@ -49,8 +70,8 @@ services:
       POSTGRES_USER: copilot
       POSTGRES_PASSWORD: copilot
       POSTGRES_DB: copilot
-    ports:
-      - "5432:5432"
+    expose:
+      - "5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -67,9 +88,9 @@ services:
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
-    ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Console UI
+    expose:
+      - "9000"   # S3 API
+      - "9001"   # Console UI
     volumes:
       - minio-data:/data
     healthcheck:
@@ -82,22 +103,34 @@ services:
   vault:
     image: hashicorp/vault:latest
     container_name: copilot-vault
+    # IPC_LOCK requires CAP_SETFCAP, which the host kernel (e.g. WSL2)
+    # may not grant. `SKIP_SETCAP=true` makes the entrypoint skip the
+    # setcap step — fine for dev mode (in-memory, no swap exposure).
     cap_add:
       - IPC_LOCK
     environment:
       VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
       VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
       VAULT_ADDR: http://0.0.0.0:8200
-    ports:
-      - "8200:8200"
+      SKIP_SETCAP: "true"
+    expose:
+      - "8200"
     command: server -dev
     networks: [copilot-net]
+    healthcheck:
+      # `vault status` returns 0 only when initialized + unsealed.
+      # In dev mode that's the case from boot.
+      test: ["CMD-SHELL", "vault status -address=http://127.0.0.1:8200 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
 
   redis:
     image: redis:alpine
     container_name: copilot-redis
-    ports:
-      - "6379:6379"
+    expose:
+      - "6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -111,8 +144,9 @@ services:
     image: arizephoenix/phoenix:latest
     container_name: copilot-phoenix
     ports:
-      - "6006:6006"   # Phoenix UI
-      - "4317:4317"   # OTLP gRPC ingest
+      - "6006:6006"   # Phoenix UI — published so you can view traces from the host
+    expose:
+      - "4317"        # OTLP gRPC ingest — internal only
     volumes:
       - phoenix-data:/mnt/data
     networks: [copilot-net]
