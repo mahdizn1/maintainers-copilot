@@ -19,3 +19,5 @@ data_ml/data/processed/*
 !data_ml/data/raw/.gitkeep
 !data_ml/data/processed/.gitkeep
 CLAUDE.md
+.claude/
+*.pdf
