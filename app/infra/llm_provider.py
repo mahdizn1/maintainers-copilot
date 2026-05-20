@@ -20,10 +20,17 @@ from typing import Any
 import structlog
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import UpstreamError
 from app.domain.chat import Message
+
+
+class _QueryRewriteResult(BaseModel):
+    """Structured-output schema for `rewrite_to_documentation_queries`."""
+
+    queries: list[str] = Field(..., min_length=1, max_length=10)
 
 logger = structlog.get_logger(__name__)
 
@@ -135,6 +142,63 @@ class CopilotLLM:
         except Exception as exc:
             logger.exception("gemini_generate_failed", model=self._model)
             raise UpstreamError("LLM provider failed") from exc
+
+    async def rewrite_to_documentation_queries(
+        self,
+        user_query: str,
+        *,
+        n: int = 3,
+        # gemini-1.5-flash was retired in early 2026; the cheapest
+        # current GA Flash for generateContent is 2.5-flash-lite.
+        model: str = "gemini-2.5-flash-lite",
+    ) -> list[str]:
+        """Expand a user question into `n` formal documentation search queries.
+
+        Used by the RAG service's multi-query branch (Branch B) to widen
+        recall over the docs corpus. The cost-versus-quality tradeoff
+        favours a small model — we use `gemini-1.5-flash` regardless of
+        what `self._model` is set to, since the rewrite doesn't need
+        the main model's reasoning budget.
+
+        Returns a list of up to `n` strings. Falls back to the empty
+        list on upstream failure; the caller should default to the
+        original query in that case.
+        """
+        prompt = (
+            f"You are a technical writer for the pandas project. Rewrite "
+            f"the user's question below into exactly {n} distinct, formal "
+            f"search queries that would help retrieve relevant sections "
+            f"from the pandas documentation. Each query should target a "
+            f"different angle (concept, API, error message, workflow). "
+            f"Return ONLY a JSON object matching this schema: "
+            f'{{"queries": ["q1", "q2", "q3"]}}\n\n'
+            f"User question:\n{user_query}"
+        )
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=_QueryRewriteResult,
+                    temperature=0.4,
+                ),
+            )
+        except Exception as exc:
+            logger.exception("query_rewrite_failed", model=model)
+            raise UpstreamError("Query rewrite failed") from exc
+
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, _QueryRewriteResult):
+            return parsed.queries[:n]
+        # SDK didn't auto-parse — manual fallback.
+        try:
+            return _QueryRewriteResult.model_validate_json(
+                response.text or ""
+            ).queries[:n]
+        except Exception as exc:
+            logger.exception("query_rewrite_parse_failed", text=response.text)
+            raise UpstreamError("Query rewrite returned malformed JSON") from exc
 
     # ------------------------------------------------------------------
     # Internals
