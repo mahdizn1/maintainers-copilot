@@ -37,6 +37,7 @@ from app.domain.inference import (
 from app.infra.llm_provider import CopilotLLM
 from app.infra.model_client import ModelServerClient
 from app.services import memory_service
+from app.services.rag_service import RAGService
 from app.services.short_term_memory import ShortTermMemoryManager
 
 logger = structlog.get_logger(__name__)
@@ -116,6 +117,46 @@ def _build_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="search_knowledge_base",
+                    description=(
+                        "Search the curated maintainer knowledge base "
+                        "(past pandas issues + official documentation) "
+                        "for context relevant to the user's question. "
+                        "Returns a Markdown block with two sections: "
+                        "'### RELEVANT PAST ISSUES ###' (issues + "
+                        "maintainer answers) and "
+                        "'### OFFICIAL DOCUMENTATION ###' (doc chunks). "
+                        "Use this when the user asks about pandas "
+                        "behavior, an error message, or how to do "
+                        "something. Optionally pass `entities` "
+                        "(error class names, function names, package "
+                        "names) to enable hybrid keyword search over "
+                        "issues — call `extract_entities` first if "
+                        "the question contains specific identifiers "
+                        "worth filtering on."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "query": str_param(
+                                "Free-text query to look up in the corpus. "
+                                "Use the user's natural-language question, "
+                                "lightly normalized if needed."
+                            ),
+                            "entities": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(type=types.Type.STRING),
+                                description=(
+                                    "Optional keyword list (error names, "
+                                    "function names, etc.) for hybrid "
+                                    "search. Omit for semantic-only."
+                                ),
+                            ),
+                        },
+                        required=["query"],
+                    ),
+                ),
+                types.FunctionDeclaration(
                     name="write_memory",
                     description=(
                         "Persist a stable fact about the maintainer to "
@@ -162,11 +203,13 @@ class ChatService:
         model_client: ModelServerClient,
         short_term: ShortTermMemoryManager,
         system_prompt: str,
+        rag: RAGService,
     ) -> None:
         self._llm = llm
         self._model_client = model_client
         self._short_term = short_term
         self._base_system_prompt = system_prompt
+        self._rag = rag
         self._tools = _build_tool_declarations()
 
     async def process_message(
@@ -331,6 +374,20 @@ class ChatService:
                     SummarizationRequest(issue_thread_text=args["text"])
                 )
                 return {"summary": resp.summary}
+
+            if name == "search_knowledge_base":
+                rag_query = args["query"]
+                # `entities` is optional and may arrive as None or as
+                # a list. Empty list = "no entities" → semantic only.
+                raw_entities = args.get("entities") or []
+                entities = [e for e in raw_entities if isinstance(e, str) and e.strip()]
+                context = await self._rag.retrieve_context(
+                    query=rag_query,
+                    extracted_entities=entities or None,
+                )
+                if not context:
+                    return {"context": "", "note": "No relevant context found in the corpus."}
+                return {"context": context}
 
             if name == "write_memory":
                 memory_type_str = args.get("memory_type", "semantic")

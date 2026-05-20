@@ -122,12 +122,22 @@ def short_term():
 
 
 @pytest.fixture
-def chat_service(llm, model_client, short_term):
+def rag():
+    """Mock RAGService — default returns an empty corpus block so tests
+    that don't care about RAG behave identically to before."""
+    m = MagicMock()
+    m.retrieve_context = AsyncMock(return_value="")
+    return m
+
+
+@pytest.fixture
+def chat_service(llm, model_client, short_term, rag):
     return ChatService(
         llm=llm,
         model_client=model_client,
         short_term=short_term,
         system_prompt="SYSTEM",
+        rag=rag,
     )
 
 
@@ -288,6 +298,127 @@ async def test_summarize_tool_routes_to_summarize(
     )
 
     model_client.summarize.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# search_knowledge_base — RAG-as-a-tool
+# ---------------------------------------------------------------------------
+
+async def test_search_knowledge_base_routes_to_rag_service(
+    chat_service, llm, rag, session, user_id_a
+):
+    """LLM asks for search_knowledge_base → RAGService.retrieve_context
+    gets called and the returned Markdown block is wrapped as
+    `{"context": ...}` for the LLM to read."""
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response(
+            [("search_knowledge_base",
+              {"query": "groupby column missing",
+               "entities": ["KeyError", "groupby"]})]
+        ),
+        _fake_text_response(
+            "Per the docs (groupby.rst), DataFrame.groupby raises KeyError "
+            "when the column is missing."
+        ),
+    ]
+    rag.retrieve_context.return_value = (
+        "### RELEVANT PAST ISSUES ###\n- https://example/1\n  Stuff."
+    )
+
+    out = await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="why does groupby fail with KeyError?",
+        session=session,
+    )
+
+    assert "groupby.rst" in out
+    rag.retrieve_context.assert_awaited_once()
+    call_kwargs = rag.retrieve_context.await_args.kwargs
+    assert call_kwargs["query"] == "groupby column missing"
+    assert call_kwargs["extracted_entities"] == ["KeyError", "groupby"]
+
+
+async def test_search_knowledge_base_strips_blank_entities(
+    chat_service, llm, rag, session, user_id_a
+):
+    """The LLM may pass empty/None entries — filter them so the sparse
+    branch doesn't run with garbage."""
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response(
+            [("search_knowledge_base",
+              {"query": "groupby", "entities": ["", None, " ", "real"]})]
+        ),
+        _fake_text_response("ok"),
+    ]
+    rag.retrieve_context.return_value = ""
+
+    await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="?",
+        session=session,
+    )
+
+    call_kwargs = rag.retrieve_context.await_args.kwargs
+    assert call_kwargs["extracted_entities"] == ["real"]
+
+
+async def test_search_knowledge_base_with_no_entities_passes_none(
+    chat_service, llm, rag, session, user_id_a
+):
+    """Omitted/empty entities → semantic-only (None passed to RAG)."""
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response([("search_knowledge_base", {"query": "groupby"})]),
+        _fake_text_response("ok"),
+    ]
+    rag.retrieve_context.return_value = ""
+
+    await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="?",
+        session=session,
+    )
+
+    call_kwargs = rag.retrieve_context.await_args.kwargs
+    assert call_kwargs["extracted_entities"] is None
+
+
+async def test_search_knowledge_base_empty_context_returns_note(
+    chat_service, llm, rag, session, user_id_a
+):
+    """When retrieve_context returns "" (no hits OR upstream outage),
+    the LLM sees an explicit `note` rather than just an empty string."""
+    captured_responses: list = []
+
+    async def _capture_then_text(*_args, **kwargs):
+        captured_responses.append(kwargs.get("contents"))
+        # First call → tool request; subsequent → text.
+        if len(captured_responses) == 1:
+            return _fake_tool_response(
+                [("search_knowledge_base", {"query": "obscure"})]
+            )
+        return _fake_text_response("Sorry, no context.")
+
+    llm.generate_with_contents.side_effect = _capture_then_text
+    rag.retrieve_context.return_value = ""
+
+    out = await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="?",
+        session=session,
+    )
+
+    assert out == "Sorry, no context."
+    # The follow-up `contents` list should include a function_response
+    # carrying the "No relevant context found." note.
+    follow_up = captured_responses[1]
+    # Last entry is the function_response wrapper.
+    last = follow_up[-1]
+    parts_repr = repr(last)
+    assert "No relevant context found" in parts_repr
 
 
 # ---------------------------------------------------------------------------
