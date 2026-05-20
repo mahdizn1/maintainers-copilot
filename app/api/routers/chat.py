@@ -34,6 +34,7 @@ async def chat(
         model_client=request.app.state.model_client,
         short_term=short_term,
         system_prompt=request.app.state.system_prompt,
+        rag=request.app.state.rag,
     )
     reply = await service.process_message(
         user_id=current_user.id,

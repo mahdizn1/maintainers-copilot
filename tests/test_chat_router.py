@@ -121,6 +121,11 @@ def test_app(llm, model_client, fake_redis, monkeypatch):
     app.state.model_client = model_client
     app.state.system_prompt = "TEST_SYSTEM"
 
+    # Stub RAGService — no real corpus queries in the router test.
+    rag = MagicMock()
+    rag.retrieve_context = AsyncMock(return_value="")
+    app.state.rag = rag
+
     # get_redis_client() is called directly inside the route — not via
     # Depends — so we monkey-patch the module-level reference.
     monkeypatch.setattr(

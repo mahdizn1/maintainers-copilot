@@ -22,6 +22,7 @@ from app.api.routers import chat as chat_router
 from app.api.routers import widget_config as widget_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import CopilotError, UpstreamError
+from app.infra.embeddings import Embedder
 from app.infra.llm_provider import CopilotLLM, load_system_prompt
 from app.infra.logging import configure_logging
 from app.infra.minio_client import MinioClient
@@ -94,6 +95,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.model_client = ModelServerClient(settings)
     app.state.system_prompt = load_system_prompt()
     app.state.jwt_secret = _resolve_jwt_secret(settings, app.state.vault)
+
+    # RAG stack: Embedder + the existing CopilotLLM (for the multi-query
+    # rewriter) + the existing async session factory. Lazy-imported here
+    # so module-level test imports stay cheap.
+    from app.db.session import async_session_factory
+    from app.services.rag_service import RAGService
+
+    app.state.embedder = Embedder(settings)
+    app.state.rag = RAGService(
+        embedder=app.state.embedder,
+        llm=app.state.llm,
+        session_factory=async_session_factory,
+    )
 
     logger.info("startup", env=settings.app_env, model=settings.llm_model)
     try:

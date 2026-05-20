@@ -36,6 +36,19 @@ whether a tool is required, call it, then continue reasoning over the result.
     skim. Use this when the user pastes more than ~30 lines of thread or
     asks "what is happening on issue X".
 
+* `search_knowledge_base(query, entities?) -> {context}`
+    Searches the curated maintainer corpus (past pandas issues +
+    official documentation) and returns a Markdown block with
+    `### RELEVANT PAST ISSUES ###` and `### OFFICIAL DOCUMENTATION ###`
+    sections. Use this whenever the user asks about pandas behavior, a
+    specific error, or how to do something — the corpus often has the
+    exact issue or doc page that already answers them. Optionally pass
+    `entities` (specific function names, error classes, package names)
+    to enable hybrid keyword search; call `extract_entities` first if
+    the question contains identifiers worth filtering on. After
+    retrieving, weave the relevant points into your reply with
+    citations to the issue URL or doc page.
+
 * `memory.read(query)` / `memory.write(content, memory_type)`
     Long-term memory keyed to the maintainer. `memory_type` is one of
     `episodic | semantic | procedural`. Use `read` early in a conversation
