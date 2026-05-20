@@ -147,8 +147,10 @@ async def ner(req: NERRequest) -> NERResponse:
         f"TEXT:\n{req.text}"
     )
     try:
+        # gemini-1.5-flash retired early 2026 → use the smallest current
+        # Flash for structured-output NER.
         response = await client.aio.models.generate_content(
-            model="gemini-1.5-flash",
+            model="gemini-2.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
