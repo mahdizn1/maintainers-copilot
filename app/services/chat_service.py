@@ -179,16 +179,25 @@ class ChatService:
     ) -> str:
         log = logger.bind(conversation_id=conversation_id, user_id=str(user_id))
 
-        # 1. System instructions (base prompt loaded once at startup,
-        #    augmented per-request with retrieved memories).
+        # 1. Pre-classify the incoming message so we can narrow the RAG
+        #    search by intent. Classifier failure is non-fatal: we just
+        #    skip the filter and search across all labels.
+        issue_label = await self._classify_user_intent(user_message)
+        if issue_label is not None:
+            log = log.bind(intent=issue_label.value)
+            log.info("user_intent_classified")
+
+        # 2. System instructions (base prompt loaded once at startup,
+        #    augmented per-request with retrieved memories filtered by
+        #    the inferred intent).
         retrieved = await memory_service.retrieve_relevant_memories(
-            session, user_id, user_message
+            session, user_id, user_message, issue_label=issue_label
         )
         system_prompt = self._base_system_prompt
         if retrieved:
             system_prompt = f"{self._base_system_prompt}\n\n{retrieved}"
 
-        # 2. Short-term history + the new user turn.
+        # 3. Short-term history + the new user turn.
         history_dicts = await self._short_term.get_history(user_id, conversation_id)
         contents: list[types.Content] = self._history_to_contents(history_dicts)
         contents.append(
@@ -198,7 +207,7 @@ class ChatService:
             )
         )
 
-        # 3. Loop until the model emits text only.
+        # 4. Loop until the model emits text only.
         final_text: str | None = None
         for iteration in range(MAX_TOOL_ITERATIONS):
             response = await self._llm.generate_with_contents(
@@ -243,7 +252,7 @@ class ChatService:
             log.warning("react_loop_exhausted", iterations=MAX_TOOL_ITERATIONS)
             final_text = LOOP_EXHAUSTED_FALLBACK
 
-        # 4. Persist user + assistant turns (refreshes the 4h TTL).
+        # 5. Persist user + assistant turns (refreshes the 4h TTL).
         await self._short_term.append_messages(
             user_id,
             conversation_id,
@@ -253,6 +262,38 @@ class ChatService:
             ],
         )
         return final_text
+
+    # ------------------------------------------------------------------
+    # Intent pre-classification
+    # ------------------------------------------------------------------
+
+    async def _classify_user_intent(self, user_message: str) -> IssueLabel | None:
+        """Best-effort classifier call. Returns the label or `None`.
+
+        The classifier is a soft signal used to narrow RAG retrieval. If
+        the model server is down or the call errors, we degrade
+        gracefully: search across all labels instead of failing the
+        whole request. Same resilience guarantee as the in-loop tool
+        calls in `_dispatch_tool`.
+        """
+        try:
+            resp = await self._model_client.classify(
+                ClassificationRequest(
+                    title=user_message[:80], body=user_message
+                )
+            )
+        except (
+            ModelServerUnavailableError,
+            ToolExecutionError,
+            UpstreamError,
+            CopilotError,
+        ) as exc:
+            logger.warning(
+                "intent_classify_failed_falling_back",
+                error=exc.public_message,
+            )
+            return None
+        return resp.label
 
     # ------------------------------------------------------------------
     # Tool dispatch

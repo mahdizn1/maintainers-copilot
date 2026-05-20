@@ -219,3 +219,31 @@ async def test_retrieve_passes_user_id_to_repo(
 
     search.assert_awaited_once()
     assert search.await_args.kwargs["user_id"] == user_id
+
+
+async def test_retrieve_forwards_issue_label_to_repo(
+    monkeypatch, session, user_id
+):
+    """When the classifier supplies an intent, the repo gets the filter."""
+    from app.domain.enums import IssueLabel
+
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(memory_service.memory_repo, "search_by_embedding", search)
+
+    await memory_service.retrieve_relevant_memories(
+        session, user_id, "boom", issue_label=IssueLabel.BUG
+    )
+
+    assert search.await_args.kwargs["issue_label"] == IssueLabel.BUG
+
+
+async def test_retrieve_passes_none_label_when_not_provided(
+    monkeypatch, session, user_id
+):
+    """No filter when issue_label is omitted — caller can opt-out cleanly."""
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(memory_service.memory_repo, "search_by_embedding", search)
+
+    await memory_service.retrieve_relevant_memories(session, user_id, "q")
+
+    assert search.await_args.kwargs["issue_label"] is None

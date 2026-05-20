@@ -11,9 +11,10 @@ in one place — model_server and the API can never drift apart.
 """
 from __future__ import annotations
 
-import asyncio
-import random
+import json
+from pathlib import Path
 
+import joblib
 import structlog
 from fastapi import FastAPI, HTTPException
 from google import genai
@@ -36,6 +37,33 @@ configure_logging(_settings)
 
 logger = structlog.get_logger(__name__)
 _genai_client: genai.Client | None = None
+
+# ---------------------------------------------------------------------------
+# Trained classifier — loaded once at import time.
+# ---------------------------------------------------------------------------
+# The Random Forest predicts integer class indices, not strings. The
+# index → label mapping is read from the model card's `per_class` dict
+# (whose key order mirrors the LabelEncoder used at training time):
+# 0=bug, 1=docs, 2=feature, 3=question.
+_MODELS_DIR = Path(__file__).resolve().parent / "models"
+_VECTORIZER = joblib.load(_MODELS_DIR / "tfidf_vectorizer_v2.joblib")
+_CLASSIFIER = joblib.load(_MODELS_DIR / "best_classical_model_v2.joblib")
+
+with (_MODELS_DIR / "model_card_classical_v2.json").open() as _f:
+    _MODEL_CARD = json.load(_f)
+_INDEX_TO_LABEL: list[str] = list(_MODEL_CARD["metrics"]["per_class"].keys())
+
+assert len(_INDEX_TO_LABEL) == len(_CLASSIFIER.classes_), (
+    f"label/class count mismatch: card={_INDEX_TO_LABEL} "
+    f"classes_={list(_CLASSIFIER.classes_)}"
+)
+
+logger.info(
+    "classifier_loaded",
+    model_type=_MODEL_CARD.get("model_type"),
+    labels=_INDEX_TO_LABEL,
+    macro_f1=_MODEL_CARD.get("metrics", {}).get("macro_f1"),
+)
 
 
 def _get_genai_client() -> genai.Client:
@@ -64,17 +92,43 @@ async def health() -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# /classify — mocked. Real classifier lands when the fine-tune is trained.
+# /classify — TF-IDF + tuned Random Forest. See model_card_classical_v2.json.
 # ---------------------------------------------------------------------------
 
 @app.post("/classify", response_model=ClassificationResponse)
 async def classify(req: ClassificationRequest) -> ClassificationResponse:
-    # Simulate model latency so the client-side timeout / parallel-call code
-    # gets exercised in dev.
-    await asyncio.sleep(random.uniform(0.05, 0.25))
-    label = random.choice(list(IssueLabel))
-    confidence = round(random.uniform(0.70, 0.99), 2)
-    logger.info("classify_done", label=label.value, confidence=confidence)
+    """Run the trained classifier. Sync inference is fine — the model
+    card reports ~0.13ms per prediction, well below any HTTP overhead.
+    """
+    text = f"{req.title}\n{req.body}".strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Empty title and body.")
+
+    X = _VECTORIZER.transform([text])
+    pred_idx = int(_CLASSIFIER.predict(X)[0])
+    confidence = float(_CLASSIFIER.predict_proba(X).max())
+
+    try:
+        label_str = _INDEX_TO_LABEL[pred_idx]
+        label = IssueLabel(label_str)
+    except (IndexError, ValueError) as exc:
+        # Model produced a class we don't have an IssueLabel for — should be
+        # impossible if model_card matches the enum, but guard anyway.
+        logger.exception(
+            "classify_label_mapping_failed",
+            pred_idx=pred_idx,
+            known_labels=_INDEX_TO_LABEL,
+        )
+        raise HTTPException(
+            status_code=500, detail="Classifier returned an unknown label."
+        ) from exc
+
+    logger.info(
+        "classify_done",
+        label=label.value,
+        confidence=round(confidence, 3),
+        chars=len(text),
+    )
     return ClassificationResponse(label=label, confidence=confidence)
 
 

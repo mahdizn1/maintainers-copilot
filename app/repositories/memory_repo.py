@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Memory
-from app.domain.enums import MemoryType
+from app.domain.enums import IssueLabel, MemoryType
 from app.domain.memory import MemoryRead
 
 
@@ -49,12 +49,21 @@ async def search_by_embedding(
     user_id: UUID,
     query_vec: list[float],
     limit: int = 2,
+    issue_label: IssueLabel | None = None,
 ) -> list[MemoryRead]:
     """Top-`limit` memories for `user_id`, ordered by cosine distance.
 
     Cosine distance comes from pgvector — `Vector.cosine_distance(...)`
     compiles to the `<=>` operator on the `embedding` column. Lower
     distance = more similar.
+
+    When `issue_label` is provided, the result set is additionally
+    filtered to memories whose `label` matches the predicted intent
+    (bug / docs / feature / question). The classifier pre-classifies
+    the user's message and the chat service passes the label here so a
+    "bug" question doesn't surface "docs" memories. Memories with NULL
+    label are excluded when a filter is active — that's by design,
+    those are pre-label legacy rows.
     """
     stmt = (
         select(Memory)
@@ -62,5 +71,7 @@ async def search_by_embedding(
         .order_by(Memory.embedding.cosine_distance(query_vec))
         .limit(limit)
     )
+    if issue_label is not None:
+        stmt = stmt.where(Memory.label == issue_label.value)
     result = await session.execute(stmt)
     return [MemoryRead.model_validate(row) for row in result.scalars()]

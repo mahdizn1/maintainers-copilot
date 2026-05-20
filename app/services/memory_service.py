@@ -25,7 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import UpstreamError
-from app.domain.enums import MemoryType
+from app.domain.enums import IssueLabel, MemoryType
 from app.domain.memory import MemoryRead
 from app.repositories import audit_repo, memory_repo
 
@@ -103,17 +103,24 @@ async def retrieve_relevant_memories(
     user_id: UUID,
     query: str,
     limit: int = 2,
+    issue_label: IssueLabel | None = None,
 ) -> str:
     """Top-`limit` memories for the user, formatted as a system-prompt fragment.
 
     Returns the empty string when no rows exist so callers can safely do
     `f"{base_prompt}\\n\\n{retrieved}"` without checking length.
+
+    When `issue_label` is provided, the search additionally filters by
+    `Memory.label`. The classifier (`/classify`) supplies this label so
+    a maintainer asking about a bug doesn't get docs-tagged memories
+    mixed into the recall.
     """
     rows = await memory_repo.search_by_embedding(
         session,
         user_id=user_id,
         query_vec=compute_embedding(query),
         limit=limit,
+        issue_label=issue_label,
     )
     if not rows:
         return ""
