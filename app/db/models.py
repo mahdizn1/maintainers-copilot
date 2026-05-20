@@ -10,10 +10,22 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy import (
+    Boolean,
+    Computed,
+    DateTime,
+    Enum as SQLEnum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from app.domain.enums import IssueLabel
 
 
 class Base(DeclarativeBase):
@@ -98,3 +110,68 @@ class AuditLog(Base):
         default=datetime.utcnow,
         index=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# RAG corpora — dual-branch retrieval (dense vector + sparse TSVECTOR).
+# ---------------------------------------------------------------------------
+
+class IssueCorpus(Base):
+    """Curated GitHub issues + maintainer answers.
+
+    Each row carries both a dense embedding (semantic similarity via
+    pgvector) and a Postgres-side generated `text_search` TSVECTOR
+    (keyword recall via the GIN index). The hybrid retriever joins
+    these two ranking signals at query time.
+    """
+
+    __tablename__ = "issue_corpus"
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    issue_url: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    label: Mapped[IssueLabel] = mapped_column(
+        SQLEnum(
+            IssueLabel,
+            name="issue_label_enum",
+            values_callable=lambda enum_cls: [e.value for e in enum_cls],
+        ),
+        nullable=False,
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(768), nullable=False)
+    # Postgres computes this for us on INSERT/UPDATE — the LLM never has
+    # to maintain it from Python, and the value is always consistent
+    # with `content`. GIN index below makes keyword search O(log n).
+    text_search: Mapped[str | None] = mapped_column(
+        TSVECTOR,
+        Computed("to_tsvector('english', content)", persisted=True),
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_issue_corpus_text_search",
+            "text_search",
+            postgresql_using="gin",
+        ),
+    )
+
+
+class DocsCorpus(Base):
+    """Chunked documentation pages for dense-only retrieval.
+
+    Source docs are split into `chunk_id`-indexed slices before
+    embedding so each row fits comfortably under the embedder's token
+    cap and the retriever can return the right local section.
+    """
+
+    __tablename__ = "docs_corpus"
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    source_url: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    chunk_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(768), nullable=False)
