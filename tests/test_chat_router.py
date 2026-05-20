@@ -28,7 +28,7 @@ from app.api.routers.chat import router as chat_router
 from app.db.session import get_db
 from app.domain.memory import MemoryRead
 from app.domain.users import UserRead
-from app.domain.enums import IssueLabel, MemoryType
+from app.domain.enums import IssueLabel, MemoryType  # noqa: F401 — used by tests
 from app.domain.inference import ClassificationResponse
 
 
@@ -92,8 +92,15 @@ def llm():
 
 @pytest.fixture
 def model_client():
+    """Default classify return value — the chat service pre-classifies
+    every message before the ReAct loop. Tests can override to assert
+    on the in-loop tool dispatch."""
     m = MagicMock()
-    m.classify = AsyncMock()
+    m.classify = AsyncMock(
+        return_value=ClassificationResponse(
+            label=IssueLabel.QUESTION, confidence=0.5
+        )
+    )
     m.ner = AsyncMock()
     m.summarize = AsyncMock()
     return m

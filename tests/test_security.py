@@ -86,9 +86,14 @@ def test_expired_token_is_rejected() -> None:
 def test_tampered_signature_is_rejected() -> None:
     token = create_access_token(user_id=uuid4(), secret=SECRET)
 
-    # Flip the last char of the signature segment.
+    # Flip a char in the MIDDLE of the signature, not the trailing one.
+    # base64url's last 4 chars are redundant (they share padding bits) so
+    # flipping the last char can decode to the same bytes ~25% of the time
+    # and the test would be flaky. Mid-string chars are full 6 bits each.
     parts = token.split(".")
-    bad_sig = parts[2][:-1] + ("a" if parts[2][-1] != "a" else "b")
+    sig = parts[2]
+    mid = len(sig) // 2
+    bad_sig = sig[:mid] + ("a" if sig[mid] != "a" else "b") + sig[mid + 1 :]
     tampered = ".".join([parts[0], parts[1], bad_sig])
 
     with pytest.raises(AuthenticationError):

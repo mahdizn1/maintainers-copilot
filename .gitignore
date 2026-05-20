@@ -22,3 +22,5 @@ CLAUDE.md
 .claude/
 *.pdf
 project-brief.md
+# Windows NTFS metadata that tags along when files are copied into WSL2.
+*:Zone.Identifier

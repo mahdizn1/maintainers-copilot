@@ -100,8 +100,17 @@ def llm():
 
 @pytest.fixture
 def model_client():
+    """Default classify returns a sensible label — the chat service
+    pre-classifies every message before the loop runs, so tests that
+    don't care about classification still need this to be valid.
+    Tests that DO care override `model_client.classify.return_value`.
+    """
     m = MagicMock()
-    m.classify = AsyncMock()
+    m.classify = AsyncMock(
+        return_value=ClassificationResponse(
+            label=IssueLabel.QUESTION, confidence=0.5
+        )
+    )
     m.ner = AsyncMock()
     m.summarize = AsyncMock()
     return m
@@ -132,7 +141,7 @@ def session():
 def stub_memory_service(monkeypatch):
     """By default, retrieve returns nothing and save returns a fresh row."""
 
-    async def _retrieve(_session, _user_id, _query, limit=2):
+    async def _retrieve(_session, _user_id, _query, limit=2, issue_label=None):
         return ""
 
     async def _save(session, user_id, content, memory_type):
@@ -210,7 +219,13 @@ async def test_history_replayed_into_llm_contents(
 async def test_classify_tool_routes_to_model_client(
     chat_service, llm, model_client, session, user_id_a
 ):
-    """LLM asks for classify_issue → ModelServerClient.classify gets called."""
+    """LLM asks for classify_issue → ModelServerClient.classify gets called.
+
+    Note: the service also pre-classifies the user_message before the
+    loop, so classify is now called TWICE per request — once for the
+    pre-classification and once for the tool. We assert on the tool
+    call (the last one).
+    """
     llm.generate_with_contents.side_effect = [
         _fake_tool_response([("classify_issue", {"text": "app crashes"})]),
         _fake_text_response("That's a bug."),
@@ -227,9 +242,9 @@ async def test_classify_tool_routes_to_model_client(
     )
 
     assert out == "That's a bug."
-    model_client.classify.assert_awaited_once()
-    # The request payload carries the LLM-provided text.
-    classify_req = model_client.classify.await_args.args[0]
+    assert model_client.classify.await_count == 2
+    # Last call is the explicit tool call; its body carries the LLM-provided text.
+    classify_req = model_client.classify.await_args_list[-1].args[0]
     assert classify_req.body == "app crashes"
 
 
@@ -350,6 +365,71 @@ async def test_unknown_tool_name_is_handled_gracefully(
 
 
 # ---------------------------------------------------------------------------
+# Pre-classification → RAG label filter
+# ---------------------------------------------------------------------------
+
+async def test_pre_classify_label_is_passed_to_retrieve(
+    chat_service, llm, model_client, monkeypatch, session, user_id_a
+):
+    """The classifier's prediction must flow into retrieve_relevant_memories
+    so the RAG search is narrowed by intent."""
+    captured: dict = {}
+
+    async def _retrieve(_session, _user_id, _query, limit=2, issue_label=None):
+        captured["issue_label"] = issue_label
+        return ""
+
+    monkeypatch.setattr(
+        "app.services.chat_service.memory_service.retrieve_relevant_memories",
+        _retrieve,
+    )
+
+    model_client.classify.return_value = ClassificationResponse(
+        label=IssueLabel.BUG, confidence=0.93
+    )
+    llm.generate_with_contents.return_value = _fake_text_response("ok")
+
+    await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="app crashes",
+        session=session,
+    )
+
+    assert captured["issue_label"] == IssueLabel.BUG
+
+
+async def test_pre_classify_failure_falls_back_to_unfiltered_retrieve(
+    chat_service, llm, model_client, monkeypatch, session, user_id_a
+):
+    """Classifier failure must NOT crash the chat — we degrade to no filter."""
+    captured: dict = {}
+
+    async def _retrieve(_session, _user_id, _query, limit=2, issue_label=None):
+        captured["issue_label"] = issue_label
+        return ""
+
+    monkeypatch.setattr(
+        "app.services.chat_service.memory_service.retrieve_relevant_memories",
+        _retrieve,
+    )
+
+    model_client.classify.side_effect = ModelServerUnavailableError()
+    llm.generate_with_contents.return_value = _fake_text_response("ok")
+
+    out = await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="anything",
+        session=session,
+    )
+
+    assert out == "ok"
+    # Filter was NOT applied — degraded gracefully.
+    assert captured["issue_label"] is None
+
+
+# ---------------------------------------------------------------------------
 # Iteration cap
 # ---------------------------------------------------------------------------
 
@@ -401,7 +481,7 @@ async def test_retrieved_memories_appended_to_system_prompt(
     system_instruction the LLM sees."""
     snippet = "Relevant Past Facts:\n- the maintainer prefers pytest"
 
-    async def _retrieve(_s, _u, _q, limit=2):
+    async def _retrieve(_s, _u, _q, limit=2, issue_label=None):
         return snippet
 
     monkeypatch.setattr(

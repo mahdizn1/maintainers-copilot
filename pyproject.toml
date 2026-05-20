@@ -26,6 +26,10 @@ dependencies = [
     "structlog>=24.4",
     "pyjwt>=2.9",
     "bcrypt>=4.2",
+    # Pin to the same minor that the bundled joblib artifacts were trained on.
+    # Mismatch raises `InconsistentVersionWarning` and risks subtle pickle drift.
+    "scikit-learn~=1.6.1",
+    "joblib>=1.4",
 ]
 
 [project.optional-dependencies]

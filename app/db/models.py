@@ -74,6 +74,13 @@ class Memory(Base):
     # 768-dim matches the embedding model we plan to use (e.g. bge-base).
     # If we change embedding models, bump dim and ship a migration.
     embedding: Mapped[list[float]] = mapped_column(Vector(768), nullable=False)
+    # Set by the trained classifier (model_server /classify) when the
+    # memory is written, used by `search_by_embedding` to narrow RAG
+    # results to the predicted intent. Nullable so legacy rows from
+    # before the classifier landed continue to load.
+    label: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True
+    )
 
 
 class AuditLog(Base):

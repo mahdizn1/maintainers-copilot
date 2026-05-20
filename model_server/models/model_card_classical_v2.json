@@ -1,0 +1,34 @@
+{
+    "model_type": "Random Forest (Tuned)",
+    "metrics": {
+        "accuracy": 0.9598930481283422,
+        "macro_f1": 0.8989609294140066,
+        "per_class": {
+            "bug": {
+                "precision": 0.9547325102880658,
+                "recall": 0.9957081545064378,
+                "f1-score": 0.9747899159663865,
+                "support": 233.0
+            },
+            "docs": {
+                "precision": 0.9879518072289156,
+                "recall": 0.9111111111111111,
+                "f1-score": 0.9479768786127167,
+                "support": 90.0
+            },
+            "feature": {
+                "precision": 0.9545454545454546,
+                "recall": 0.8936170212765957,
+                "f1-score": 0.9230769230769231,
+                "support": 47.0
+            },
+            "question": {
+                "precision": 0.75,
+                "recall": 0.75,
+                "f1-score": 0.75,
+                "support": 4.0
+            }
+        }
+    },
+    "latency_per_issue_sec": 0.00012881806827483967
+}
