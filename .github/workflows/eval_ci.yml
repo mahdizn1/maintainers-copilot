@@ -5,6 +5,12 @@ on:
   push:
     branches: [main, master]
 
+# Cancel superseded runs on the same ref — the long jobs below burn
+# Gemini quota, no point billing for a draft someone keeps pushing to.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
@@ -25,10 +31,11 @@ jobs:
       - name: Run unit tests (redaction, security, chat, rag, etc.)
         run: pytest -q
 
-  rag-evaluation:
-    # End-to-end RAG eval against a live Postgres + pgvector + MinIO.
-    # Runs after unit-tests so we don't burn embedding quota on a PR
-    # that's already broken at the unit level.
+  classifier-golden:
+    # Threshold gate on the COMMITTED classifier golden set
+    # (data_ml/data/golden_sets/classifier_golden_set.json).
+    # The deployed Random Forest must beat the macro-F1 floor in
+    # eval_thresholds.yaml or this job — and the build — fails.
     needs: unit-tests
     runs-on: ubuntu-latest
 
@@ -59,13 +66,8 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
-        # GHA `services:` can't pass `command:` directly; use the
-        # default entrypoint, which serves /data.
 
     env:
-      # Override the docker-compose-internal hostnames with the CI
-      # service names. Postgres gets the localhost-host mapping;
-      # MinIO does too.
       POSTGRES_HOST: localhost
       POSTGRES_PORT: "5432"
       POSTGRES_USER: copilot
@@ -74,12 +76,93 @@ jobs:
       MINIO_ENDPOINT: http://localhost:9000
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
-      # Skip Vault entirely — eval doesn't need auth.
       VAULT_ADDR: http://localhost:8200
       VAULT_TOKEN: dev-root-token
       REDIS_HOST: localhost
-      # GEMINI_API_KEY comes from GitHub Secrets so the eval can call
-      # both embeddings and the RAGAS judge LLM.
+      JWT_SECRET: ci-jwt-secret-not-used-by-eval-only-loads-settings
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Run classifier threshold gate (committed golden set)
+        run: python tests/evaluate_classifier.py
+
+      - name: Upload classifier eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classifier-eval-report
+          path: classifier_eval_report.json
+          if-no-files-found: ignore
+
+  rag-golden:
+    # Threshold gate on the COMMITTED RAG golden set
+    # (data_ml/data/golden_sets/rag_golden_set.json) against RAGAS
+    # metrics (faithfulness, answer_relevancy) plus our own custom
+    # retrieval metrics (Hit@5, MRR@10). Thresholds live in
+    # eval_thresholds.yaml.
+    #
+    # The golden set's expected_urls range up to position ~911 of the
+    # 1000-row issue corpus, so we ingest the full issues corpus before
+    # evaluating — anything less and Hit@5 collapses to 0 for the
+    # later-positioned questions.
+    needs: unit-tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: copilot
+          POSTGRES_PASSWORD: copilot
+          POSTGRES_DB: copilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U copilot -d copilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+      MINIO_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      VAULT_ADDR: http://localhost:8200
+      VAULT_TOKEN: dev-root-token
+      REDIS_HOST: localhost
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       JWT_SECRET: ci-jwt-secret-not-used-by-eval-only-loads-settings
 
@@ -100,20 +183,166 @@ jobs:
       - name: Apply migrations
         run: alembic upgrade head
 
-      - name: Ingest a tiny smoke corpus
-        # Only need a couple records for the eval gates to be meaningful
-        # — the FULL corpus ingest happens out-of-band, not on every PR.
-        run: |
-          python scripts/ingest_corpora.py --limit 10 --sleep-seconds 0
+      - name: Ingest the full issues corpus
+        # Issues-only — the committed RAG golden's expected_urls all
+        # point at issues, and the docs branch isn't graded by Hit@K.
+        # `--sleep-seconds 1` is a courtesy throttle for the embedding
+        # endpoint's per-minute quota.
+        run: python scripts/ingest_corpora.py --issues-only --sleep-seconds 1
 
-      - name: Generate the RAG golden set
-        run: python scripts/generate_temp_golden.py --require-comments
-
-      - name: Run RAG Evaluations
+      - name: Run RAG threshold gate (committed golden set)
         run: python tests/evaluate_rag.py
 
-      - name: Generate the classifier golden set
-        run: python scripts/generate_classifier_golden.py
+      - name: Upload RAG eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rag-eval-report
+          path: eval_report.json
+          if-no-files-found: ignore
 
-      - name: Run Classifier Evaluations
-        run: python tests/evaluate_classifier.py
+  smoke-e2e:
+    # End-to-end smoke against a real running stack. Only runs once
+    # both golden-set gates have passed — no point burning the stack
+    # warmup if an upstream eval is already red.
+    #
+    # The stack here is intentionally a *partial* docker-compose
+    # equivalent: Postgres + Redis + MinIO + Vault, plus uvicorn in
+    # the host runner. We skip `model_server` (the chat path degrades
+    # gracefully when classifier/NER/summarizer tools are unavailable)
+    # and Phoenix (traces aren't asserted on by the smoke).
+    needs: [classifier-golden, rag-golden]
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: copilot
+          POSTGRES_PASSWORD: copilot
+          POSTGRES_DB: copilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U copilot -d copilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+      vault:
+        image: hashicorp/vault:latest
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+          SKIP_SETCAP: "true"
+        ports:
+          - 8200:8200
+        options: >-
+          --cap-add IPC_LOCK
+          --health-cmd "wget -qO- http://127.0.0.1:8200/v1/sys/health || true"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      APP_ENV: dev
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+      REDIS_HOST: localhost
+      REDIS_PORT: "6379"
+      MINIO_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      VAULT_ADDR: http://localhost:8200
+      VAULT_TOKEN: dev-root-token
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      # JWT secret has to be a real one — the smoke test logs in.
+      # Not a security concern: it's a per-run value never used outside
+      # this ephemeral runner.
+      JWT_SECRET: ci-smoke-jwt-secret-do-not-reuse
+      # The chat service tries to reach model_server for the soft
+      # pre-classification step; an unreachable host falls back to
+      # `issue_label=None` via UpstreamError → that's the graceful
+      # degradation path we explicitly want covered by the smoke.
+      MODEL_SERVER_URL: http://127.0.0.1:9 # closed port → triggers degradation
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Start the FastAPI app
+        # Background uvicorn — `&` detaches so the next step can poll
+        # /health. Logs land in uvicorn.log for upload on failure.
+        run: |
+          nohup uvicorn app.main:app \
+            --host 127.0.0.1 \
+            --port 8000 \
+            > uvicorn.log 2>&1 &
+          echo "uvicorn_pid=$!" >> "$GITHUB_ENV"
+
+      - name: Wait for /health
+        # 30 attempts × 2s = 60s budget. Generous enough for cold-start
+        # OTel + Vault round-trips on a chilly runner.
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health > /dev/null; then
+              echo "api healthy"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "api never became healthy"
+          tail -n 200 uvicorn.log
+          exit 1
+
+      - name: Run smoke test
+        run: python scripts/smoke_test.py
+        env:
+          COPILOT_URL: http://127.0.0.1:8000
+
+      - name: Upload uvicorn log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uvicorn-log
+          path: uvicorn.log
+          if-no-files-found: ignore

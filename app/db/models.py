@@ -20,6 +20,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
@@ -92,6 +93,15 @@ class Memory(Base):
     # before the classifier landed continue to load.
     label: Mapped[str | None] = mapped_column(
         String(32), nullable=True, index=True
+    )
+    # Server-side default so existing rows backfill via the migration and
+    # the column never lands NULL in production. The memory inspector
+    # endpoint surfaces this to maintainers so they can see *when* a fact
+    # was learned.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
     )
 
 

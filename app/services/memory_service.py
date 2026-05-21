@@ -75,9 +75,12 @@ async def save_long_term_memory(
             content=content,
             embedding=embedding,
         )
+        # Rubric: AuditLog row must carry the *acting user* as actor —
+        # not "system" — so an admin can trace every long-term memory
+        # write back to a real principal.
         await audit_repo.create(
             session,
-            actor="system",
+            actor=str(user_id),
             action="WRITE_MEMORY",
             target=str(memory.id),
         )
@@ -96,6 +99,22 @@ async def save_long_term_memory(
         memory_type=memory_type.value,
     )
     return memory
+
+
+async def list_user_memories(
+    session: AsyncSession,
+    user_id: UUID,
+    limit: int = 100,
+) -> list[MemoryRead]:
+    """Every memory belonging to `user_id`, newest first.
+
+    Powers the admin Memory Inspector (`GET /api/memory`). Strictly
+    scoped — listing across users would be an IDOR; the router resolves
+    the user via the JWT-validated principal and passes it here.
+    """
+    return await memory_repo.list_by_user(
+        session, user_id=user_id, limit=limit
+    )
 
 
 async def retrieve_relevant_memories(

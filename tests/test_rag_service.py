@@ -272,8 +272,9 @@ async def test_retrieve_context_swallows_branch_failures(
 async def test_issues_hybrid_routes_to_corpus_repo(
     fake_embedder, fake_llm, fake_session_factory, monkeypatch
 ):
-    """Service composes the two repo functions; sparse runs ONLY when
-    the agent provided entities; RRF fuses both lists in pure Python."""
+    """Service composes the two repo functions. Per the rubric's graceful
+    degradation rule, sparse runs in BOTH cases — entities preferred,
+    raw user query as fallback. RRF then fuses both signals."""
     from app.domain.corpus import IssueCorpusRead
     from uuid import UUID
 
@@ -300,13 +301,15 @@ async def test_issues_hybrid_routes_to_corpus_repo(
         embedder=fake_embedder, llm=fake_llm, session_factory=fake_session_factory
     )
 
-    # Run 1: no entities → sparse NOT called, only dense.
+    # Run 1: no entities → sparse STILL runs, with the raw user query
+    # as its text input (graceful degradation, not skip).
     await svc._search_issues_hybrid("q", session=None, extracted_entities=None)
     dense_mock.assert_awaited()
-    sparse_mock.assert_not_awaited()
+    sparse_mock.assert_awaited_once()
+    assert sparse_mock.await_args.kwargs["text_query"] == "q"
     assert dense_mock.await_args.kwargs["limit"] == 10  # DENSE_TOP_K
 
-    # Run 2: entities → both called, fused via RRF.
+    # Run 2: entities → sparse uses the entity tokens.
     dense_mock.reset_mock()
     sparse_mock.reset_mock()
     hits = await svc._search_issues_hybrid(
@@ -314,5 +317,6 @@ async def test_issues_hybrid_routes_to_corpus_repo(
     )
     dense_mock.assert_awaited_once()
     sparse_mock.assert_awaited_once()
+    assert sparse_mock.await_args.kwargs["text_query"] == "KeyError"
     # `a` is rank 1 in dense AND rank 2 in sparse → RRF puts it first.
     assert hits[0].url == a.issue_url

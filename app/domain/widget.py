@@ -27,5 +27,5 @@ class WidgetConfigCreate(WidgetConfigBase):
 class WidgetConfigRead(WidgetConfigBase):
     model_config = ConfigDict(from_attributes=True)
 
-    widget_id: UUID
+    id: UUID
     created_by: UUID
