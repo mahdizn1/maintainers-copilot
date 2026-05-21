@@ -38,6 +38,7 @@ from collections import defaultdict
 from uuid import UUID
 
 import structlog
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -68,6 +69,43 @@ DOCS_PREVIEW_CHARS: int = 600
 
 
 # ---------------------------------------------------------------------------
+# Public return shape
+# ---------------------------------------------------------------------------
+
+class IssueHit(BaseModel):
+    """One retrieved row from `IssueCorpus`."""
+
+    url: str
+    label: str
+    content: str
+    rank: int = Field(..., ge=1)
+
+
+class DocsHit(BaseModel):
+    """One retrieved chunk from `DocsCorpus`."""
+
+    source_url: str
+    chunk_id: int
+    content: str
+    rank: int = Field(..., ge=1)
+
+
+class RetrievalResult(BaseModel):
+    """What `retrieve_context` hands back.
+
+    `markdown` is the agent-facing block (the tool's payload). The
+    `issue_hits` / `docs_hits` lists are the raw rows kept around so
+    callers can do their own things — snapshot to object storage,
+    compute retrieval metrics in the eval harness, build provenance
+    UIs, etc.
+    """
+
+    markdown: str
+    issue_hits: list[IssueHit] = Field(default_factory=list)
+    docs_hits: list[DocsHit] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
 
@@ -95,12 +133,16 @@ class RAGService:
         query: str,
         session: AsyncSession | None = None,
         extracted_entities: list[str] | None = None,
-    ) -> str:
-        """Run both branches in parallel and return one Markdown block.
+    ) -> RetrievalResult:
+        """Run both branches in parallel; return Markdown + structured hits.
 
         The `session` argument is accepted for API symmetry with other
         services but is intentionally NOT used — each branch opens its
         own session (see module docstring for why).
+
+        On a total RAG outage the method returns an empty
+        `RetrievalResult` (empty markdown, no hits) rather than raising
+        — chat must never 500 because of retrieval.
         """
         del session  # see docstring
         issues_task = self._search_issues_hybrid(
@@ -109,14 +151,37 @@ class RAGService:
         docs_task = self._search_docs_multiquery(query, session=None)
 
         try:
-            issues, docs = await asyncio.gather(issues_task, docs_task)
+            issue_hits, docs_hits = await asyncio.gather(issues_task, docs_task)
         except Exception:
             logger.exception("retrieve_context_failed", query_preview=query[:80])
-            # RAG failure should not take down chat — return empty
-            # context so the agent answers from its parametric knowledge.
-            return ""
+            return RetrievalResult(markdown="", issue_hits=[], docs_hits=[])
 
-        return self._format(issues, docs)
+        return RetrievalResult(
+            markdown=self._format(issue_hits, docs_hits),
+            issue_hits=issue_hits,
+            docs_hits=docs_hits,
+        )
+
+    async def retrieve_dense_issue_urls(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+    ) -> list[str]:
+        """Pure-dense top-K issue URLs for retrieval-metric evaluation.
+
+        Skips RRF and sparse search so the result has a clean,
+        comparable rank order for Hit@K / MRR@K. Used by
+        `tests/evaluate_rag.py`; not on the request hot path.
+        """
+        embedding = (await self._embedder.embed([query]))[0]
+        async with self._session_factory() as session:
+            stmt = (
+                select(IssueCorpus.issue_url)
+                .order_by(IssueCorpus.embedding.cosine_distance(embedding))
+                .limit(limit)
+            )
+            return list((await session.execute(stmt)).scalars())
 
     # ---------- Branch A: hybrid over issues ----------
 
@@ -125,9 +190,8 @@ class RAGService:
         query: str,
         session: AsyncSession | None = None,
         extracted_entities: list[str] | None = None,
-    ) -> list[str]:
-        """Dense + (optional) sparse, fused with RRF. Returns top-N text strings."""
-        # Use the passed session if given, else open a fresh one.
+    ) -> list[IssueHit]:
+        """Dense + (optional) sparse, fused with RRF. Returns hit objects."""
         if session is not None:
             return await self._issues_hybrid_with(session, query, extracted_entities)
         async with self._session_factory() as s:
@@ -138,7 +202,7 @@ class RAGService:
         session: AsyncSession,
         query: str,
         extracted_entities: list[str] | None,
-    ) -> list[str]:
+    ) -> list[IssueHit]:
         # 1. Dense search.
         query_embedding = (await self._embedder.embed([query]))[0]
         dense_stmt = (
@@ -178,7 +242,7 @@ class RAGService:
             final_n=len(top),
             entities=bool(extracted_entities),
         )
-        return [self._format_issue(row) for row in top]
+        return [self._to_issue_hit(row, rank) for rank, row in enumerate(top, start=1)]
 
     # ---------- Branch B: multi-query over docs ----------
 
@@ -186,7 +250,7 @@ class RAGService:
         self,
         query: str,
         session: AsyncSession | None = None,
-    ) -> list[str]:
+    ) -> list[DocsHit]:
         """Rewrite → embed all → search → dedupe. Returns top-N text strings.
 
         Operates with its own per-query sessions so the 3 dense searches
@@ -245,7 +309,7 @@ class RAGService:
             unique=len(unique),
             final_n=len(top),
         )
-        return [self._format_doc(row) for row in top]
+        return [self._to_docs_hit(row, rank) for rank, row in enumerate(top, start=1)]
 
     # ---------- helpers ----------
 
@@ -277,30 +341,44 @@ class RAGService:
         return [rows_by_id[i] for i in ordered_ids]
 
     @staticmethod
-    def _format_issue(row: IssueCorpus) -> str:
+    def _to_issue_hit(row: IssueCorpus, rank: int) -> IssueHit:
         snippet = (row.content or "").strip()
         if len(snippet) > ISSUE_PREVIEW_CHARS:
             snippet = snippet[:ISSUE_PREVIEW_CHARS].rstrip() + "…"
-        return f"- {row.issue_url} ({row.label.value})\n  {snippet}"
+        return IssueHit(
+            url=row.issue_url,
+            label=row.label.value if hasattr(row.label, "value") else str(row.label),
+            content=snippet,
+            rank=rank,
+        )
 
     @staticmethod
-    def _format_doc(row: DocsCorpus) -> str:
+    def _to_docs_hit(row: DocsCorpus, rank: int) -> DocsHit:
         snippet = (row.content or "").strip()
         if len(snippet) > DOCS_PREVIEW_CHARS:
             snippet = snippet[:DOCS_PREVIEW_CHARS].rstrip() + "…"
-        return f"- {row.source_url}#chunk-{row.chunk_id}\n  {snippet}"
+        return DocsHit(
+            source_url=row.source_url,
+            chunk_id=row.chunk_id,
+            content=snippet,
+            rank=rank,
+        )
 
     @staticmethod
-    def _format(issues: list[str], docs: list[str]) -> str:
-        """Assemble the final Markdown block. Empty branches are skipped
-        rather than emitting a header with no items underneath."""
+    def _format(issues: list[IssueHit], docs: list[DocsHit]) -> str:
+        """Assemble the agent-facing Markdown block from structured hits.
+
+        Empty branches are skipped rather than emitting an orphan header.
+        """
         parts: list[str] = []
         if issues:
             parts.append("### RELEVANT PAST ISSUES ###")
-            parts.extend(issues)
+            for h in issues:
+                parts.append(f"- {h.url} ({h.label})\n  {h.content}")
         if docs:
             if parts:
                 parts.append("")  # blank separator line
             parts.append("### OFFICIAL DOCUMENTATION ###")
-            parts.extend(docs)
+            for h in docs:
+                parts.append(f"- {h.source_url}#chunk-{h.chunk_id}\n  {h.content}")
         return "\n".join(parts)

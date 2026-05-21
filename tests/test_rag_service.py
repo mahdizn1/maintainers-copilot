@@ -18,7 +18,7 @@ import pytest
 
 from app.core.exceptions import UpstreamError
 from app.domain.enums import IssueLabel
-from app.services.rag_service import RAGService, RRF_K
+from app.services.rag_service import DocsHit, IssueHit, RAGService, RRF_K
 
 
 # ---------------------------------------------------------------------------
@@ -96,9 +96,18 @@ def test_rrf_only_dense() -> None:
 # Markdown formatting
 # ---------------------------------------------------------------------------
 
+def _ihit(url: str = "http://x", label: str = "bug", content: str = "c", rank: int = 1) -> IssueHit:
+    return IssueHit(url=url, label=label, content=content, rank=rank)
+
+
+def _dhit(source_url: str = "http://docs/x", chunk_id: int = 0, content: str = "c", rank: int = 1) -> DocsHit:
+    return DocsHit(source_url=source_url, chunk_id=chunk_id, content=content, rank=rank)
+
+
 def test_format_emits_both_headers_when_both_branches_have_rows() -> None:
     out = RAGService._format(
-        issues=["- issue 1", "- issue 2"], docs=["- doc 1"]
+        issues=[_ihit(url="http://i/1"), _ihit(url="http://i/2", rank=2)],
+        docs=[_dhit(source_url="http://d/1")],
     )
     assert "### RELEVANT PAST ISSUES ###" in out
     assert "### OFFICIAL DOCUMENTATION ###" in out
@@ -108,7 +117,7 @@ def test_format_emits_both_headers_when_both_branches_have_rows() -> None:
 
 
 def test_format_skips_header_when_branch_empty() -> None:
-    out = RAGService._format(issues=[], docs=["- doc 1"])
+    out = RAGService._format(issues=[], docs=[_dhit(source_url="http://d/1")])
     assert "### RELEVANT PAST ISSUES ###" not in out
     assert "### OFFICIAL DOCUMENTATION ###" in out
 
@@ -117,18 +126,18 @@ def test_format_returns_empty_string_when_no_results() -> None:
     assert RAGService._format([], []) == ""
 
 
-def test_format_issue_truncates_long_content() -> None:
+def test_to_issue_hit_truncates_long_content() -> None:
     """The preview is bounded so a 50K-char issue body doesn't blow up the prompt."""
-    big_issue = _issue(content="x" * 5000)
-    out = RAGService._format_issue(big_issue)
-    # The preview must end with an ellipsis and be much shorter than 5000 chars.
-    assert "…" in out
-    assert len(out) < 1000
+    big_row = _issue(content="x" * 5000)
+    hit = RAGService._to_issue_hit(big_row, rank=1)
+    assert hit.content.endswith("…")
+    assert len(hit.content) <= 800
 
 
-def test_format_doc_includes_source_and_chunk() -> None:
+def test_to_docs_hit_includes_source_and_chunk_in_format() -> None:
     doc = _doc(source_url="http://docs/getting_started.rst", chunk_id=7, content="hi")
-    out = RAGService._format_doc(doc)
+    hit = RAGService._to_docs_hit(doc, rank=1)
+    out = RAGService._format(issues=[], docs=[hit])
     assert "http://docs/getting_started.rst#chunk-7" in out
     assert "hi" in out
 
@@ -196,17 +205,19 @@ async def test_docs_multiquery_dedupes_chunks(fake_embedder, fake_llm, fake_sess
     canned.extend([[a, b], [a, c], [a], [a]])
 
     svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
-    out = await svc._search_docs_multiquery("what is a series?", session=None)
+    hits = await svc._search_docs_multiquery("what is a series?", session=None)
 
     # 3 unique chunks survive after dedup.
-    assert len(out) == 3
+    assert len(hits) == 3
     # `a` must be first (showed up in all 4 lists, ranked first each time).
-    assert "http://docs/a" in out[0]
-    # b and c must both appear, only once each.
-    text = "\n".join(out)
-    assert text.count("http://docs/a") == 1
-    assert text.count("http://docs/b") == 1
-    assert text.count("http://docs/c") == 1
+    assert hits[0].source_url == "http://docs/a"
+    # Each source URL appears at most once.
+    urls = [h.source_url for h in hits]
+    assert urls.count("http://docs/a") == 1
+    assert urls.count("http://docs/b") == 1
+    assert urls.count("http://docs/c") == 1
+    # Ranks are 1-indexed and contiguous.
+    assert [h.rank for h in hits] == [1, 2, 3]
 
 
 async def test_docs_multiquery_degrades_when_rewriter_errors(
@@ -217,22 +228,24 @@ async def test_docs_multiquery_degrades_when_rewriter_errors(
     canned.append([_doc(source_url="http://docs/only-original-query")])
 
     svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
-    out = await svc._search_docs_multiquery("explain groupby", session=None)
+    hits = await svc._search_docs_multiquery("explain groupby", session=None)
 
     # Rewriter dead → we still embed and search the original query once.
     fake_llm.rewrite_to_documentation_queries.assert_awaited_once()
-    assert any("only-original-query" in line for line in out)
+    assert any(h.source_url == "http://docs/only-original-query" for h in hits)
 
 
 async def test_retrieve_context_swallows_branch_failures(
     fake_embedder, fake_llm, fake_session_factory
 ):
-    """A RAG outage must not take down the chat — return empty context
-    so the agent answers from its parametric knowledge."""
+    """A RAG outage must not take down the chat — return an empty
+    RetrievalResult (markdown='', no hits) so the agent answers from
+    its parametric knowledge."""
     factory, _ = fake_session_factory
-    # Make the embedder itself raise to break both branches.
     fake_embedder.embed.side_effect = UpstreamError("embeddings down")
 
     svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
     out = await svc.retrieve_context(query="anything")
-    assert out == ""
+    assert out.markdown == ""
+    assert out.issue_hits == []
+    assert out.docs_hits == []

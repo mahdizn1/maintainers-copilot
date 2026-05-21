@@ -122,9 +122,16 @@ def test_app(llm, model_client, fake_redis, monkeypatch):
     app.state.system_prompt = "TEST_SYSTEM"
 
     # Stub RAGService — no real corpus queries in the router test.
+    from app.services.rag_service import RetrievalResult
+
     rag = MagicMock()
-    rag.retrieve_context = AsyncMock(return_value="")
+    rag.retrieve_context = AsyncMock(
+        return_value=RetrievalResult(markdown="", issue_hits=[], docs_hits=[])
+    )
     app.state.rag = rag
+
+    # Stub MinioClient — snapshots are fire-and-forget; not exercised here.
+    app.state.minio = None
 
     # get_redis_client() is called directly inside the route — not via
     # Depends — so we monkey-patch the module-level reference.

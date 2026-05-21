@@ -5,6 +5,9 @@ Construct one instance per process and inject it into services.
 """
 from __future__ import annotations
 
+import io
+import json as jsonlib
+from typing import Any
 from urllib.parse import urlparse
 
 import structlog
@@ -60,3 +63,30 @@ class MinioClient:
         except Exception:
             logger.exception("minio_healthcheck_failed")
             return False
+
+    def upload_json(self, *, bucket: str, key: str, payload: Any) -> None:
+        """Write a JSON payload to `bucket/key`. Creates the bucket if missing.
+
+        Sync — callers in async contexts should wrap in
+        `asyncio.to_thread(...)` so the event loop isn't blocked on the
+        upload. `default=str` in `json.dumps` is intentional so UUIDs
+        and datetimes serialize without bespoke encoders.
+        """
+        self.ensure_bucket(bucket)
+        body = jsonlib.dumps(payload, default=str).encode("utf-8")
+        try:
+            self._client.put_object(
+                bucket_name=bucket,
+                object_name=key,
+                data=io.BytesIO(body),
+                length=len(body),
+                content_type="application/json",
+            )
+        except S3Error as exc:
+            logger.exception(
+                "minio_upload_failed", bucket=bucket, key=key, error=exc.code
+            )
+            raise UpstreamError(f"MinIO upload failed: {exc.code}") from exc
+        except Exception as exc:
+            logger.exception("minio_upload_unexpected", bucket=bucket, key=key)
+            raise UpstreamError("MinIO upload failed") from exc
