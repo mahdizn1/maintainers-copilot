@@ -25,10 +25,8 @@ Flags:
 from __future__ import annotations
 
 import argparse
-import ast
 import asyncio
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -51,6 +49,7 @@ from app.db.models import DocsCorpus, IssueCorpus
 from app.db.session import async_session_factory
 from app.domain.enums import IssueLabel
 from app.infra.logging import configure_logging
+from app.services import corpus_text
 
 logger = structlog.get_logger(__name__)
 
@@ -68,103 +67,17 @@ DOCS_PATH = Path("data_ml/data/raw/pandas_docs_corpus.json")
 
 
 # ---------------------------------------------------------------------------
-# Cleaning + formatting helpers
+# Cleaning + formatting — delegated to app.services.corpus_text so the
+# eval harness and the golden-set generator preprocess query text the
+# same way the corpus was indexed. Local aliases preserve the existing
+# call sites in the rest of this file.
 # ---------------------------------------------------------------------------
 
-_TRIPLE_NEWLINE_RE = re.compile(r"\n{3,}")
-_TRAILING_WS_RE = re.compile(r"[ \t]+\n")
-
-
-def _clean_whitespace(text: str) -> str:
-    """Normalize line endings and collapse runs of blank lines.
-
-    Keeps paragraph structure (single blank line = paragraph break) but
-    kills the long `\r\n\r\n\r\n` runs that GitHub's API hands us.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _TRIPLE_NEWLINE_RE.sub("\n\n", text)
-    text = _TRAILING_WS_RE.sub("\n", text)
-    return text.strip()
-
-
-# Sphinx artifacts that show up in the pandas .rst pages.
-_DOCS_HEADER_RE = re.compile(r"\{\{\s*header\s*\}\}", re.IGNORECASE)
-_RULE_LINE_RE = re.compile(r"^[*=\-~^#]{4,}\s*$", re.MULTILINE)  # ===, ***, ---, ~~~
-_SUPPRESS_RE = re.compile(r":suppress:.*$", re.MULTILINE)
-_DIRECTIVE_RE = re.compile(r"^\.\.\s+[\w:-]+::.*$", re.MULTILINE)  # `.. ipython::`
-
-
-def _clean_docs(content: str) -> str:
-    """Strip Sphinx artifacts that would otherwise add noise to the vector."""
-    content = _DOCS_HEADER_RE.sub("", content)
-    content = _RULE_LINE_RE.sub("", content)
-    content = _SUPPRESS_RE.sub("", content)
-    content = _DIRECTIVE_RE.sub("", content)
-    return _clean_whitespace(content)
-
-
-def _parse_comments(raw: object) -> list[dict]:
-    """The corpus stores `maintainer_comments` as a Python-repr string of
-    a list of dicts. Parse it safely; degrade to [] on anything weird."""
-    if isinstance(raw, list):
-        return [c for c in raw if isinstance(c, dict)]
-    if not isinstance(raw, str) or not raw.strip():
-        return []
-    try:
-        parsed = ast.literal_eval(raw)
-    except (ValueError, SyntaxError):
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [c for c in parsed if isinstance(c, dict)]
-
-
-def format_issue(record: dict) -> str:
-    """Build a semantic blob from one issue record.
-
-    Headers force the LLM to read the Q&A structure: who asked what,
-    what the maintainers said. Without them, embedding quality drops
-    because the model can't tell where the problem ends and the
-    answer begins.
-    """
-    title = (record.get("title") or "").strip()
-    body = _clean_whitespace(record.get("body") or "")
-    comments = _parse_comments(record.get("maintainer_comments"))
-    comment_bodies = "\n\n---\n\n".join(
-        _clean_whitespace(c.get("body") or "")
-        for c in comments
-        if c.get("body")
-    ).strip() or "(no maintainer responses)"
-
-    return (
-        f"Issue: {title}\n\n"
-        f"Problem Description:\n{body}\n\n"
-        f"Maintainer Solution:\n{comment_bodies}"
-    ).strip()
-
-
-def chunk_doc(content: str, target_chars: int = 1500) -> list[str]:
-    """Greedy paragraph chunking up to ~target_chars per chunk.
-
-    text-embedding-004 caps at ~2048 tokens (~8KB); 1500 chars leaves
-    plenty of headroom and gives the retriever finer-grained matches.
-    """
-    if len(content) <= target_chars:
-        return [content]
-
-    chunks: list[str] = []
-    current = ""
-    for paragraph in content.split("\n\n"):
-        if not current:
-            current = paragraph
-        elif len(current) + len(paragraph) + 2 <= target_chars:
-            current = f"{current}\n\n{paragraph}"
-        else:
-            chunks.append(current.strip())
-            current = paragraph
-    if current.strip():
-        chunks.append(current.strip())
-    return chunks
+_clean_whitespace = corpus_text.clean_whitespace
+_clean_docs = corpus_text.clean_docs
+_parse_comments = corpus_text.parse_comments
+format_issue = corpus_text.format_issue
+chunk_doc = corpus_text.chunk_doc
 
 
 def _batched(items: list, size: int) -> Iterable[list]:
