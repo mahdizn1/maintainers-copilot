@@ -1,18 +1,24 @@
-"""Two-branch advanced retrieval engine.
+"""Two-branch advanced retrieval engine — service layer only.
+
+This module orchestrates retrieval; it does NOT own SQL. Per
+CLAUDE.md §2, every query lives in
+`app.repositories.corpus_repo` and the service composes those
+primitives.
 
 Branch A — `IssueCorpus` (hybrid):
-    * Dense: cosine distance over the 768-dim `embedding` column.
-    * Sparse: PostgreSQL FTS over the auto-computed `text_search`
-      TSVECTOR, gated on the presence of `extracted_entities` from
-      the ReAct agent's NER step.
-    * Fused with Reciprocal Rank Fusion (k=60). Top-N issues out.
+    * Dense: `corpus_repo.search_issues_dense`.
+    * Sparse: `corpus_repo.search_issues_sparse`, gated on the
+      presence of `extracted_entities` from the ReAct agent's NER step.
+    * Fused with Reciprocal Rank Fusion (k=60) in pure Python.
+      Top-N issues out.
 
 Branch B — `DocsCorpus` (multi-query):
     * Rewrite the user's question into 3 formal documentation queries
       via a lightweight model.
-    * Embed all 3 in a single batched HTTP call.
-    * Run 3 dense searches concurrently (each on its own session), then
-      deduplicate by chunk id. Top-N unique chunks out.
+    * Embed all 3 (+ the original) in a single batched HTTP call.
+    * Run dense searches concurrently — each on its own session via
+      `corpus_repo.search_docs_dense` — then deduplicate by chunk id.
+      Top-N unique chunks out.
 
 The orchestrator (`retrieve_context`) runs Branch A and Branch B
 concurrently and returns one Markdown block with `### RELEVANT PAST
@@ -21,15 +27,14 @@ is meant to be appended to the main agent's system prompt.
 
 # Note on session handling
 
-The user's original spec passed an `AsyncSession` into each branch.
 `asyncio.gather` over two branches sharing a single session would
 serialize at best and raise `InvalidRequestError` at worst (an asyncpg
-connection can serve one in-flight query, and SQLAlchemy 2.0 async
-sessions are not concurrency-safe). We deviate from the spec by taking
-an `async_sessionmaker` in the constructor and opening a fresh
-read-only session inside each branch. The signatures still accept a
-session parameter for API parity, but the internal queries use a
-freshly-opened one. The chat router never has to know the difference.
+connection can serve one in-flight query; SQLAlchemy 2.0 async
+sessions are not concurrency-safe). The service takes an
+`async_sessionmaker` in the constructor and opens a fresh read-only
+session inside each concurrent leg. The public methods accept an
+optional `session` argument for API symmetry but it isn't used by the
+internal queries — they go via the repo with their own session.
 """
 from __future__ import annotations
 
@@ -39,13 +44,13 @@ from uuid import UUID
 
 import structlog
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import UpstreamError
-from app.db.models import DocsCorpus, IssueCorpus
+from app.domain.corpus import DocsCorpusRead, IssueCorpusRead
 from app.infra.embeddings import Embedder
 from app.infra.llm_provider import CopilotLLM
+from app.repositories import corpus_repo
 
 logger = structlog.get_logger(__name__)
 
@@ -176,12 +181,10 @@ class RAGService:
         """
         embedding = (await self._embedder.embed([query]))[0]
         async with self._session_factory() as session:
-            stmt = (
-                select(IssueCorpus.issue_url)
-                .order_by(IssueCorpus.embedding.cosine_distance(embedding))
-                .limit(limit)
+            rows = await corpus_repo.search_issues_dense(
+                session, embedding=embedding, limit=limit
             )
-            return list((await session.execute(stmt)).scalars())
+        return [row.issue_url for row in rows]
 
     # ---------- Branch A: hybrid over issues ----------
 
@@ -203,36 +206,27 @@ class RAGService:
         query: str,
         extracted_entities: list[str] | None,
     ) -> list[IssueHit]:
-        # 1. Dense search.
+        # 1. Dense search via repo.
         query_embedding = (await self._embedder.embed([query]))[0]
-        dense_stmt = (
-            select(IssueCorpus)
-            .order_by(IssueCorpus.embedding.cosine_distance(query_embedding))
-            .limit(DENSE_TOP_K)
+        dense_rows = await corpus_repo.search_issues_dense(
+            session, embedding=query_embedding, limit=DENSE_TOP_K
         )
-        dense_rows = list((await session.execute(dense_stmt)).scalars())
 
-        # 2. Sparse search — only if the agent passed us NER entities.
-        sparse_rows: list[IssueCorpus] = []
+        # 2. Sparse search via repo — only if the agent passed us NER
+        #    entities. The repo's empty-input guard means we don't have
+        #    to special-case a whitespace-only entity list.
+        sparse_rows: list[IssueCorpusRead] = []
         if extracted_entities:
             entity_query = " ".join(e for e in extracted_entities if e).strip()
             if entity_query:
-                tsq = func.plainto_tsquery("english", entity_query)
-                sparse_stmt = (
-                    select(IssueCorpus)
-                    .where(IssueCorpus.text_search.op("@@")(tsq))
-                    .order_by(func.ts_rank(IssueCorpus.text_search, tsq).desc())
-                    .limit(SPARSE_TOP_K)
-                )
-                sparse_rows = list(
-                    (await session.execute(sparse_stmt)).scalars()
+                sparse_rows = await corpus_repo.search_issues_sparse(
+                    session, text_query=entity_query, limit=SPARSE_TOP_K
                 )
 
         # 3. RRF fuse (or pass dense through unchanged when sparse skipped).
-        if sparse_rows:
-            fused = self._rrf_fuse(dense_rows, sparse_rows)
-        else:
-            fused = dense_rows
+        fused: list[IssueCorpusRead] = (
+            self._rrf_fuse(dense_rows, sparse_rows) if sparse_rows else dense_rows
+        )
 
         top = fused[:HYBRID_FINAL_N]
         logger.info(
@@ -277,14 +271,11 @@ class RAGService:
 
         # 3. Per-embedding dense search, concurrent and each on its own
         #    session (asyncpg can't multiplex on one connection).
-        async def _search_one(vec: list[float]) -> list[DocsCorpus]:
+        async def _search_one(vec: list[float]) -> list[DocsCorpusRead]:
             async with self._session_factory() as s:
-                stmt = (
-                    select(DocsCorpus)
-                    .order_by(DocsCorpus.embedding.cosine_distance(vec))
-                    .limit(DOCS_PER_QUERY)
+                return await corpus_repo.search_docs_dense(
+                    s, embedding=vec, limit=DOCS_PER_QUERY
                 )
-                return list((await s.execute(stmt)).scalars())
 
         per_query_results = await asyncio.gather(
             *(_search_one(v) for v in embeddings)
@@ -294,7 +285,7 @@ class RAGService:
         #    appeared (so a chunk that ranks first under multiple
         #    rewrites stays near the top).
         seen: set[UUID] = set()
-        unique: list[DocsCorpus] = []
+        unique: list[DocsCorpusRead] = []
         for rows in per_query_results:
             for row in rows:
                 if row.id not in seen:
@@ -315,10 +306,10 @@ class RAGService:
 
     @staticmethod
     def _rrf_fuse(
-        dense: list[IssueCorpus],
-        sparse: list[IssueCorpus],
+        dense: list[IssueCorpusRead],
+        sparse: list[IssueCorpusRead],
         k: int = RRF_K,
-    ) -> list[IssueCorpus]:
+    ) -> list[IssueCorpusRead]:
         """Reciprocal Rank Fusion — combines two ranked lists by id.
 
         For each document d:
@@ -326,9 +317,10 @@ class RAGService:
 
         where `rank` is 1-indexed. Documents missing from one list
         contribute 0 from that list. k=60 is the canonical default.
+        Pure Python — no SQL, no I/O.
         """
         scores: dict[UUID, float] = defaultdict(float)
-        rows_by_id: dict[UUID, IssueCorpus] = {}
+        rows_by_id: dict[UUID, IssueCorpusRead] = {}
 
         for rank, row in enumerate(dense, start=1):
             scores[row.id] += 1.0 / (k + rank)
@@ -341,19 +333,19 @@ class RAGService:
         return [rows_by_id[i] for i in ordered_ids]
 
     @staticmethod
-    def _to_issue_hit(row: IssueCorpus, rank: int) -> IssueHit:
+    def _to_issue_hit(row: IssueCorpusRead, rank: int) -> IssueHit:
         snippet = (row.content or "").strip()
         if len(snippet) > ISSUE_PREVIEW_CHARS:
             snippet = snippet[:ISSUE_PREVIEW_CHARS].rstrip() + "…"
         return IssueHit(
             url=row.issue_url,
-            label=row.label.value if hasattr(row.label, "value") else str(row.label),
+            label=row.label.value,
             content=snippet,
             rank=rank,
         )
 
     @staticmethod
-    def _to_docs_hit(row: DocsCorpus, rank: int) -> DocsHit:
+    def _to_docs_hit(row: DocsCorpusRead, rank: int) -> DocsHit:
         snippet = (row.content or "").strip()
         if len(snippet) > DOCS_PREVIEW_CHARS:
             snippet = snippet[:DOCS_PREVIEW_CHARS].rstrip() + "…"
