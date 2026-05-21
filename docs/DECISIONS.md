@@ -29,13 +29,13 @@ LLM zero-shot baseline produced by `scripts/eval_llm_classifier.py`.
 |---|---|---|---|---|
 | Random Forest (tuned, TF-IDF) — v2 model, deduped test | **0.8974** | 0.9573 | ~0.15 ms | [`model_card_classical_v3.json`](../model_server/models/model_card_classical_v3.json) |
 | `microsoft/codebert-base` (fine-tuned) — v2 model, deduped test | **0.8973** | 0.9544 | ~27 ms | [`model_card_codebert_v3.json`](../model_server/models/model_card_codebert_v3.json) |
-| `gemini-2.5-flash-lite` (zero-shot, full deduped split, free-tier cadence) | _TBD_ | _TBD_ | ~5 s/call + 4 s sleep | run [`scripts/eval_llm_classifier.py`](../scripts/eval_llm_classifier.py) |
+| `gemini-2.5-flash-lite` (zero-shot, full deduped split, free-tier cadence) | **0.8168** | n/a | ~7 s/call + 4 s sleep | [`scripts/eval_llm_classifier.py`](../scripts/eval_llm_classifier.py) (~41 min run) |
 
 **Decision.** Ship the **tuned Random Forest**. CodeBERT matches it on
 F1 to the third decimal place and **costs ~180× more per call** (27 ms
-vs 0.15 ms). The LLM baseline is the slowest by three more orders of
-magnitude and pays per token; even if F1 lands above 0.90 it doesn't
-justify the latency or the bill on the hot path.
+vs 0.15 ms). The LLM zero-shot baseline came in **~8 F1 points lower**
+(0.8168 vs 0.8974) and is the slowest by three more orders of
+magnitude — it pays per token too. RF wins on every axis.
 
 **Consequences.**
 - `model_server` keeps loading `best_classical_model_v2.joblib` +
@@ -44,12 +44,13 @@ justify the latency or the bill on the hot path.
 - CodeBERT stays around as a reproducibility artifact and a fallback
   if a future retrain regresses RF below the macro-F1 floor in
   `eval_thresholds.yaml`.
-- The LLM column is kept as the rubric's mandatory baseline; the
-  score is populated by running `scripts/eval_llm_classifier.py`
-  (free-tier-safe ~30-minute run) and pasting the printed value here.
-  The script now points at `test_fixed_deduped.json` (351 rows, same
-  split the v3 cards use), so its number is directly comparable to
-  the two trained-model rows above.
+- The LLM column is the rubric's mandatory zero-shot baseline,
+  measured by [`scripts/eval_llm_classifier.py`](../scripts/eval_llm_classifier.py)
+  against `test_fixed_deduped.json` (same split as the v3 cards). The
+  ~8 F1 deficit vs. the trained models on a tiny 4-label space is the
+  expected gap — zero-shot LLMs are strong at open-ended generation,
+  not at out-of-distribution multi-class triage where domain priors
+  (e.g. the word "BUG:" in 80% of bug titles) dominate.
 
 ## 6. Brain LLM vs helper LLM split
 
