@@ -9,9 +9,10 @@ other baselines we ship.
 ## Substitutions vs. the original spec
 
 * **Data path**: `data/test.json` doesn't exist in this repo. The real
-  held-out split is `data_ml/data/raw/test_fixed.json` (374 records).
-  We cap at the first `LIMIT` (350) per the spec to keep wall-clock
-  reasonable on the free tier.
+  held-out split is `data_ml/data/raw/test_fixed_deduped.json` (351
+  records) — the deduped version the v3 model cards are scored on, so
+  the printed F1 is directly comparable to ADR-5's classical / CodeBERT
+  numbers. (`test_fixed.json` is the older non-deduped split.)
 * **Model**: `gemini-1.5-flash` was retired by Google in 2026 and
   returns 404 for every variant (`flash`, `flash-001`, `flash-002`,
   `flash-latest`). We substitute `gemini-2.5-flash-lite` — the cheapest
@@ -54,12 +55,15 @@ except ImportError as exc:
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = _REPO_ROOT / "data_ml" / "data" / "raw" / "test_fixed.json"
+# Deduped split — matches the support behind model_card_classical_v3 and
+# model_card_codebert_v3, so the LLM number lands apples-to-apples
+# against the trained models in ADR-5.
+DATA_PATH = _REPO_ROOT / "data_ml" / "data" / "raw" / "test_fixed_deduped.json"
 
-# Tunables. Bump LIMIT if you have paid-tier quota; drop SLEEP_BETWEEN_CALLS
-# to 0 if you're not on the free tier.
+# Tunables. The deduped split is 351 rows so LIMIT just covers all of
+# them. Drop SLEEP_BETWEEN_CALLS to 0 if you're on a paid tier.
 MODEL: str = "gemini-2.5-flash-lite"
-LIMIT: int = 350
+LIMIT: int = 351
 SLEEP_BETWEEN_CALLS: float = 4.0  # 15 RPM ⇒ 60/15 = 4s spacing
 
 # The fixed label set the classifier must choose from. Order matters

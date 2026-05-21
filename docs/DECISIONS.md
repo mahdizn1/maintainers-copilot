@@ -29,7 +29,7 @@ LLM zero-shot baseline produced by `scripts/eval_llm_classifier.py`.
 |---|---|---|---|---|
 | Random Forest (tuned, TF-IDF) — v2 model, deduped test | **0.8974** | 0.9573 | ~0.15 ms | [`model_card_classical_v3.json`](../model_server/models/model_card_classical_v3.json) |
 | `microsoft/codebert-base` (fine-tuned) — v2 model, deduped test | **0.8973** | 0.9544 | ~27 ms | [`model_card_codebert_v3.json`](../model_server/models/model_card_codebert_v3.json) |
-| `gemini-2.5-flash-lite` (zero-shot, 350 rows, free-tier cadence) | _TBD_ | _TBD_ | ~5 s/call + 4 s sleep | run [`scripts/eval_llm_classifier.py`](../scripts/eval_llm_classifier.py) |
+| `gemini-2.5-flash-lite` (zero-shot, full deduped split, free-tier cadence) | _TBD_ | _TBD_ | ~5 s/call + 4 s sleep | run [`scripts/eval_llm_classifier.py`](../scripts/eval_llm_classifier.py) |
 
 **Decision.** Ship the **tuned Random Forest**. CodeBERT matches it on
 F1 to the third decimal place and **costs ~180× more per call** (27 ms
@@ -47,9 +47,9 @@ justify the latency or the bill on the hot path.
 - The LLM column is kept as the rubric's mandatory baseline; the
   score is populated by running `scripts/eval_llm_classifier.py`
   (free-tier-safe ~30-minute run) and pasting the printed value here.
-  Note: that script runs against the (non-deduped) on-disk test set,
-  so it's not strictly apples-to-apples with the v3 numbers — when
-  the deduped split ships to disk we should re-run it.
+  The script now points at `test_fixed_deduped.json` (351 rows, same
+  split the v3 cards use), so its number is directly comparable to
+  the two trained-model rows above.
 
 ## 6. Brain LLM vs helper LLM split
 
