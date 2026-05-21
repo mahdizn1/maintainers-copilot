@@ -43,6 +43,28 @@ async def create(
     return MemoryRead.model_validate(row)
 
 
+async def list_by_user(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    limit: int = 100,
+) -> list[MemoryRead]:
+    """Every memory belonging to `user_id`, newest first.
+
+    Powers the admin Memory Inspector. Strictly filtered by user_id —
+    cross-user listing would be an IDOR; the calling router resolves
+    the user via the JWT-validated principal.
+    """
+    stmt = (
+        select(Memory)
+        .where(Memory.user_id == user_id)
+        .order_by(Memory.created_at.desc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return [MemoryRead.model_validate(row) for row in result.scalars()]
+
+
 async def search_by_embedding(
     session: AsyncSession,
     *,

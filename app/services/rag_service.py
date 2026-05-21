@@ -206,27 +206,52 @@ class RAGService:
         query: str,
         extracted_entities: list[str] | None,
     ) -> list[IssueHit]:
+        """Dense + sparse over `IssueCorpus`, fused with RRF.
+
+        Graceful degradation (rubric):
+          * Entities provided → sparse search uses the entity tokens
+            (exact-match keyword recall).
+          * No entities → sparse search falls back to the *raw user
+            query* so the keyword path still runs. We never skip sparse
+            entirely; both signals always reach RRF.
+
+        On an empty/whitespace text query we degrade further to
+        dense-only — there's no meaningful sparse query to issue.
+        """
         # 1. Dense search via repo.
         query_embedding = (await self._embedder.embed([query]))[0]
         dense_rows = await corpus_repo.search_issues_dense(
             session, embedding=query_embedding, limit=DENSE_TOP_K
         )
 
-        # 2. Sparse search via repo — only if the agent passed us NER
-        #    entities. The repo's empty-input guard means we don't have
-        #    to special-case a whitespace-only entity list.
-        sparse_rows: list[IssueCorpusRead] = []
+        # 2. Choose the sparse text. Entities preferred (the agent did
+        #    the work of pulling out high-signal tokens); otherwise the
+        #    raw user query — better than nothing.
+        sparse_text: str
+        used_entities: bool
         if extracted_entities:
-            entity_query = " ".join(e for e in extracted_entities if e).strip()
-            if entity_query:
-                sparse_rows = await corpus_repo.search_issues_sparse(
-                    session, text_query=entity_query, limit=SPARSE_TOP_K
-                )
+            sparse_text = " ".join(
+                e for e in extracted_entities if e and e.strip()
+            ).strip()
+            used_entities = bool(sparse_text)
+            if not sparse_text:
+                # Caller passed a list of empty strings — fall back to
+                # the raw query rather than skipping sparse entirely.
+                sparse_text = query.strip()
+        else:
+            sparse_text = query.strip()
+            used_entities = False
 
-        # 3. RRF fuse (or pass dense through unchanged when sparse skipped).
-        fused: list[IssueCorpusRead] = (
-            self._rrf_fuse(dense_rows, sparse_rows) if sparse_rows else dense_rows
-        )
+        sparse_rows: list[IssueCorpusRead] = []
+        if sparse_text:
+            sparse_rows = await corpus_repo.search_issues_sparse(
+                session, text_query=sparse_text, limit=SPARSE_TOP_K
+            )
+
+        # 3. RRF fuse both ranked lists. When sparse came back empty for
+        #    any reason (e.g. tsvector found no matches), `_rrf_fuse`
+        #    degrades to dense-only via the sum.
+        fused = self._rrf_fuse(dense_rows, sparse_rows)
 
         top = fused[:HYBRID_FINAL_N]
         logger.info(
@@ -234,7 +259,7 @@ class RAGService:
             dense_n=len(dense_rows),
             sparse_n=len(sparse_rows),
             final_n=len(top),
-            entities=bool(extracted_entities),
+            used_entities=used_entities,
         )
         return [self._to_issue_hit(row, rank) for rank, row in enumerate(top, start=1)]
 

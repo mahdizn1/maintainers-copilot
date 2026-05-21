@@ -13,10 +13,28 @@ calling): we need to intercept every tool dispatch and translate
 `ModelServerUnavailableError` / `ToolExecutionError` into a structured
 function_response that the LLM can apologize for, rather than letting
 the request 500.
+
+## Closure binding for `write_memory` (rubric §Rule 2)
+
+`write_memory` is the one tool the LLM could turn into an IDOR if we
+let it. The tool surface MUST NOT expose `user_id` as a parameter the
+LLM can populate. The defensive design here is two-layered:
+
+  1. The `FunctionDeclaration` exposes only `fact` + `memory_type` —
+     the LLM literally cannot ask for a different user.
+  2. `write_memory` is built as a nested coroutine inside
+     `process_message(user_id, ...)`. The trusted `user_id` is captured
+     by closure and forwarded straight to the repository. There is no
+     intermediate parameter the LLM could spoof and no instance method
+     to reach for it from outside the request.
+
+Every memory write also produces an `audit_logs` row inside the same
+request transaction (see `memory_service.save_long_term_memory`).
 """
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -30,7 +48,7 @@ from app.core.exceptions import (
     ToolExecutionError,
     UpstreamError,
 )
-from app.domain.enums import MemoryType
+from app.domain.enums import IssueLabel, MemoryType
 from app.domain.inference import (
     ClassificationRequest,
     NERRequest,
@@ -63,6 +81,15 @@ LOOP_EXHAUSTED_FALLBACK: str = (
 # N-tail trimming is a separate housekeeping concern.
 SNAPSHOT_BUCKET: str = "snapshots"
 
+# The ReAct tool name set declared to the LLM. Rubric Rule 1 requires
+# exactly these five — and only these five — to keep the tool surface
+# auditable.
+TOOL_RAG: str = "rag"
+TOOL_CLASSIFY: str = "classify_issue"
+TOOL_EXTRACT: str = "extract_entities"
+TOOL_SUMMARIZE: str = "summarize_thread"
+TOOL_WRITE_MEMORY: str = "write_memory"
+
 
 # ---------------------------------------------------------------------------
 # Tool declarations
@@ -71,9 +98,13 @@ SNAPSHOT_BUCKET: str = "snapshots"
 def _build_tool_declarations() -> list[types.Tool]:
     """Return the FunctionDeclaration set Gemini will see.
 
-    Names and arg shapes intentionally line up with the wrapper docs
-    in `prompts/system_prompt.txt`. If you rename a tool here, update
-    the prompt in the same PR.
+    Names and arg shapes line up with the wrapper docs in
+    `prompts/system_prompt.txt`. If you rename a tool here, update the
+    prompt in the same PR.
+
+    Note: `write_memory` does NOT expose `user_id`. The trusted user
+    flows in via closure in `process_message` — see the module
+    docstring for the why.
     """
     str_param = lambda desc: types.Schema(  # noqa: E731 — local helper
         type=types.Type.STRING, description=desc
@@ -83,7 +114,7 @@ def _build_tool_declarations() -> list[types.Tool]:
         types.Tool(
             function_declarations=[
                 types.FunctionDeclaration(
-                    name="classify_issue",
+                    name=TOOL_CLASSIFY,
                     description=(
                         "Classify a GitHub issue or message into one of "
                         "bug | feature | docs | question. Use when the user "
@@ -97,12 +128,14 @@ def _build_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
-                    name="extract_entities",
+                    name=TOOL_EXTRACT,
                     description=(
                         "Pull structured entities (package_name, version, "
                         "file_path, error_code, username, …) out of a wall "
-                        "of text. Use when an issue contains pasted logs or "
-                        "stack traces."
+                        "of text. Use BEFORE calling `rag` when the question "
+                        "mentions specific identifiers worth filtering on — "
+                        "the entities are passed to `rag` to enable exact-"
+                        "match keyword recall over past issues."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -111,7 +144,7 @@ def _build_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
-                    name="summarize_thread",
+                    name=TOOL_SUMMARIZE,
                     description=(
                         "Compress a long issue or PR thread into a digest. "
                         "Use when the user pastes >30 lines of thread or "
@@ -126,23 +159,21 @@ def _build_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
-                    name="search_knowledge_base",
+                    name=TOOL_RAG,
                     description=(
-                        "Search the curated maintainer knowledge base "
-                        "(past pandas issues + official documentation) "
-                        "for context relevant to the user's question. "
-                        "Returns a Markdown block with two sections: "
-                        "'### RELEVANT PAST ISSUES ###' (issues + "
-                        "maintainer answers) and "
-                        "'### OFFICIAL DOCUMENTATION ###' (doc chunks). "
-                        "Use this when the user asks about pandas "
-                        "behavior, an error message, or how to do "
-                        "something. Optionally pass `entities` "
-                        "(error class names, function names, package "
-                        "names) to enable hybrid keyword search over "
-                        "issues — call `extract_entities` first if "
-                        "the question contains specific identifiers "
-                        "worth filtering on."
+                        "Two-branch retrieval over the curated maintainer "
+                        "knowledge base (past pandas issues + official "
+                        "documentation). Returns a Markdown block with "
+                        "'### RELEVANT PAST ISSUES ###' (hybrid dense + "
+                        "sparse, RRF-fused) and '### OFFICIAL "
+                        "DOCUMENTATION ###' (multi-query, deduped). Use "
+                        "this when the user asks about pandas behavior, "
+                        "an error message, or how to do something. "
+                        "Optionally pass `extracted_entities` (error "
+                        "class names, function names, package names) to "
+                        "improve the keyword half of the issues branch — "
+                        "call `extract_entities` first if the question "
+                        "contains specific identifiers."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -152,13 +183,14 @@ def _build_tool_declarations() -> list[types.Tool]:
                                 "Use the user's natural-language question, "
                                 "lightly normalized if needed."
                             ),
-                            "entities": types.Schema(
+                            "extracted_entities": types.Schema(
                                 type=types.Type.ARRAY,
                                 items=types.Schema(type=types.Type.STRING),
                                 description=(
                                     "Optional keyword list (error names, "
-                                    "function names, etc.) for hybrid "
-                                    "search. Omit for semantic-only."
+                                    "function names, etc.) for the sparse "
+                                    "search. Omit to let RAG fall back to "
+                                    "the raw query for sparse matching."
                                 ),
                             ),
                         },
@@ -166,12 +198,14 @@ def _build_tool_declarations() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
-                    name="write_memory",
+                    name=TOOL_WRITE_MEMORY,
                     description=(
                         "Persist a stable fact about the maintainer to "
                         "long-term memory. Use AFTER the user states a "
                         "preference or decision worth remembering next "
-                        "session. Do not use for transient chatter."
+                        "session. Do not use for transient chatter. The "
+                        "tool runs against the authenticated user — the "
+                        "LLM cannot specify which user the fact is for."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -197,6 +231,12 @@ def _build_tool_declarations() -> list[types.Tool]:
             ]
         )
     ]
+
+
+# Type alias for the per-request tool callable. Every closure built in
+# `process_message` matches this shape: take the LLM-supplied args dict,
+# return the function_response payload as a dict.
+ToolFn = Callable[[dict], Awaitable[dict]]
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +301,39 @@ class ChatService:
             )
         )
 
-        # 4. Loop until the model emits text only.
+        # 4. Build the per-request tool registry. Every callable below
+        #    is a CLOSURE over the request-scoped principal (`user_id`),
+        #    the conversation, and the SQL session — the LLM never gets
+        #    to see or supply any of those.
+        #
+        #    `write_memory` is the security-critical case (rubric §2):
+        #    its closure passes `user_id` straight to the repo, so the
+        #    LLM cannot ask the system to write on another user's
+        #    behalf (IDOR). The tool's FunctionDeclaration above
+        #    deliberately does not include a `user_id` parameter.
+        async def write_memory_tool(args: dict) -> dict:
+            memory_type_str = args.get("memory_type", "semantic")
+            try:
+                memory_type = MemoryType(memory_type_str)
+            except ValueError:
+                return {"error": f"unknown memory_type: {memory_type_str}"}
+            memory = await memory_service.save_long_term_memory(
+                session=session,
+                user_id=user_id,  # ← closed-over principal, NOT from args
+                content=args["fact"],
+                memory_type=memory_type,
+            )
+            return {"saved": True, "memory_id": str(memory.id)}
+
+        tools: dict[str, ToolFn] = {
+            TOOL_CLASSIFY: self._classify_issue_tool,
+            TOOL_EXTRACT: self._extract_entities_tool,
+            TOOL_SUMMARIZE: self._summarize_tool,
+            TOOL_RAG: self._make_rag_tool(conversation_id),
+            TOOL_WRITE_MEMORY: write_memory_tool,
+        }
+
+        # 5. Loop until the model emits text only.
         final_text: str | None = None
         for iteration in range(MAX_TOOL_ITERATIONS):
             response = await self._llm.generate_with_contents(
@@ -286,11 +358,7 @@ class ChatService:
             tool_response_parts: list[types.Part] = []
             for fc in function_calls:
                 result = await self._dispatch_tool(
-                    name=fc.name,
-                    args=dict(fc.args or {}),
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    session=session,
+                    tools, name=fc.name, args=dict(fc.args or {})
                 )
                 log.info("tool_dispatched", tool=fc.name, iteration=iteration)
                 tool_response_parts.append(
@@ -307,7 +375,7 @@ class ChatService:
             log.warning("react_loop_exhausted", iterations=MAX_TOOL_ITERATIONS)
             final_text = LOOP_EXHAUSTED_FALLBACK
 
-        # 5. Persist user + assistant turns (refreshes the 4h TTL).
+        # 6. Persist user + assistant turns (refreshes the 4h TTL).
         await self._short_term.append_messages(
             user_id,
             conversation_id,
@@ -322,14 +390,16 @@ class ChatService:
     # Intent pre-classification
     # ------------------------------------------------------------------
 
-    async def _classify_user_intent(self, user_message: str) -> IssueLabel | None:
+    async def _classify_user_intent(
+        self, user_message: str
+    ) -> IssueLabel | None:
         """Best-effort classifier call. Returns the label or `None`.
 
         The classifier is a soft signal used to narrow RAG retrieval. If
         the model server is down or the call errors, we degrade
         gracefully: search across all labels instead of failing the
         whole request. Same resilience guarantee as the in-loop tool
-        calls in `_dispatch_tool`.
+        calls.
         """
         try:
             resp = await self._model_client.classify(
@@ -355,93 +425,89 @@ class ChatService:
     # ------------------------------------------------------------------
 
     async def _dispatch_tool(
-        self,
-        *,
-        name: str,
-        args: dict,
-        user_id: UUID,
-        conversation_id: str,
-        session: AsyncSession,
+        self, tools: dict[str, ToolFn], *, name: str, args: dict
     ) -> dict:
-        """Route a tool call to the right collaborator and shape the response.
-
-        Catches every domain error so the LLM sees a structured
-        `{"error": "..."}` payload rather than the request 500'ing.
-        Per CLAUDE.md §3 (error handling) and the protocol in
-        `prompts/system_prompt.txt`.
+        """Route one LLM tool call to its closure. Catches every domain
+        error so the LLM sees a structured `{"error": "..."}` payload
+        rather than the request 500'ing. Per CLAUDE.md §3 (error
+        handling) and the protocol in `prompts/system_prompt.txt`.
         """
-        try:
-            if name == "classify_issue":
-                text = args["text"]
-                resp = await self._model_client.classify(
-                    ClassificationRequest(title=text[:80], body=text)
-                )
-                return {"label": resp.label.value, "confidence": resp.confidence}
-
-            if name == "extract_entities":
-                resp = await self._model_client.ner(NERRequest(text=args["text"]))
-                return {"entities": [e.model_dump() for e in resp.entities]}
-
-            if name == "summarize_thread":
-                resp = await self._model_client.summarize(
-                    SummarizationRequest(issue_thread_text=args["text"])
-                )
-                return {"summary": resp.summary}
-
-            if name == "search_knowledge_base":
-                rag_query = args["query"]
-                # `entities` is optional and may arrive as None or as
-                # a list. Empty list = "no entities" → semantic only.
-                raw_entities = args.get("entities") or []
-                entities = [
-                    e for e in raw_entities if isinstance(e, str) and e.strip()
-                ]
-                result = await self._rag.retrieve_context(
-                    query=rag_query,
-                    extracted_entities=entities or None,
-                )
-                # Fire-and-forget snapshot — never block the request on
-                # object storage, and never let an outage in MinIO take
-                # down chat. The chat_service is the right place for
-                # this side effect: it has the conversation_id and the
-                # raw user query that rag_service doesn't see.
-                self._schedule_retrieval_snapshot(
-                    conversation_id=conversation_id,
-                    user_query=rag_query,
-                    result=result,
-                )
-                if not result.markdown:
-                    return {
-                        "context": "",
-                        "note": "No relevant context found in the corpus.",
-                    }
-                return {"context": result.markdown}
-
-            if name == "write_memory":
-                memory_type_str = args.get("memory_type", "semantic")
-                try:
-                    memory_type = MemoryType(memory_type_str)
-                except ValueError:
-                    return {"error": f"unknown memory_type: {memory_type_str}"}
-                memory = await memory_service.save_long_term_memory(
-                    session=session,
-                    user_id=user_id,
-                    content=args["fact"],
-                    memory_type=memory_type,
-                )
-                return {"saved": True, "memory_id": str(memory.id)}
-
+        fn = tools.get(name)
+        if fn is None:
             return {"error": f"unknown tool: {name}"}
-
+        try:
+            return await fn(args)
         except (
             ModelServerUnavailableError,
             ToolExecutionError,
             UpstreamError,
             CopilotError,
         ) as exc:
-            # The LLM will read this and apologize — exactly the
-            # contract spelled out in the system prompt.
             return {"error": exc.public_message}
+
+    # ------------------------------------------------------------------
+    # Stateless tool implementations
+    # ------------------------------------------------------------------
+    #
+    # These four don't need request-scoped state, so they live as
+    # methods rather than nested closures. `write_memory` is the
+    # exception — see `process_message` for why.
+
+    async def _classify_issue_tool(self, args: dict) -> dict:
+        text = args["text"]
+        resp = await self._model_client.classify(
+            ClassificationRequest(title=text[:80], body=text)
+        )
+        return {"label": resp.label.value, "confidence": resp.confidence}
+
+    async def _extract_entities_tool(self, args: dict) -> dict:
+        resp = await self._model_client.ner(NERRequest(text=args["text"]))
+        return {"entities": [e.model_dump() for e in resp.entities]}
+
+    async def _summarize_tool(self, args: dict) -> dict:
+        resp = await self._model_client.summarize(
+            SummarizationRequest(issue_thread_text=args["text"])
+        )
+        return {"summary": resp.summary}
+
+    def _make_rag_tool(self, conversation_id: str) -> ToolFn:
+        """Build the `rag` tool closure for this request.
+
+        Captures `conversation_id` so the retrieval snapshot can be
+        keyed correctly. The actual RAGService is process-wide and
+        injected via the constructor.
+        """
+
+        async def rag_tool(args: dict) -> dict:
+            rag_query = args["query"]
+            # The agent may pass entities as None or as a list. Filter
+            # empty/blank entries so the sparse branch doesn't run with
+            # garbage. Empty list ≡ no entities → RAG falls back to the
+            # raw query for sparse search (graceful degradation).
+            raw_entities = args.get("extracted_entities") or []
+            entities = [
+                e for e in raw_entities if isinstance(e, str) and e.strip()
+            ]
+            result = await self._rag.retrieve_context(
+                query=rag_query,
+                extracted_entities=entities or None,
+            )
+            # Fire-and-forget snapshot — never block the request on
+            # object storage, and never let an outage in MinIO take
+            # down chat.
+            self._schedule_retrieval_snapshot(
+                conversation_id=conversation_id,
+                user_query=rag_query,
+                result=result,
+            )
+            if not result.markdown:
+                return {
+                    "context": "",
+                    "note": "No relevant context found in the corpus.",
+                }
+            return {"context": result.markdown}
+
+        return rag_tool
 
     # ------------------------------------------------------------------
     # Retrieval snapshots → MinIO

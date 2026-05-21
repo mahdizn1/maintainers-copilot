@@ -19,7 +19,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routers import auth as auth_router
 from app.api.routers import chat as chat_router
-from app.api.routers import widget_config as widget_router
+from app.api.routers import memory as memory_router
+from app.api.routers import widgets as widgets_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import CopilotError, UpstreamError
 from app.infra.embeddings import Embedder
@@ -144,7 +145,8 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router.router)
     app.include_router(chat_router.router, prefix="/api/chat")
-    app.include_router(widget_router.router)
+    app.include_router(widgets_router.router)
+    app.include_router(memory_router.router)
 
     @app.exception_handler(CopilotError)
     async def handle_domain_error(request: Request, exc: CopilotError) -> JSONResponse:
