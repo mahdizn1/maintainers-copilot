@@ -30,10 +30,17 @@ def clean_whitespace(text: str) -> str:
     Keeps paragraph structure (single blank line = paragraph break) but
     kills the `\\r\\n\\r\\n\\r\\n` runs that GitHub's API hands back
     on issue bodies and comments.
+
+    Order of operations matters: trim per-line trailing whitespace
+    BEFORE collapsing 3+ newline runs. If we don't, input like
+    `foo\\n   \\n   \\n   \\nbar` (blank lines that hold spaces)
+    survives the triple-newline pass intact (the spaces broke up the
+    run), and only the trailing-whitespace pass produces the bare
+    `\\n\\n\\n\\n` — which is then never re-collapsed.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _TRIPLE_NEWLINE_RE.sub("\n\n", text)
     text = _TRAILING_WS_RE.sub("\n", text)
+    text = _TRIPLE_NEWLINE_RE.sub("\n\n", text)
     return text.strip()
 
 
