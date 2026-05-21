@@ -10,3 +10,8 @@ rag:
   mrr_at_10: 0.60        # mean reciprocal rank in top-10
   faithfulness: 0.75     # RAGAS — does the answer stay grounded in context?
   answer_relevancy: 0.75 # RAGAS — does the answer actually address the question?
+
+classifier:
+  macro_f1: 0.80         # tests/evaluate_classifier.py fails CI if the
+                         # deployed Random Forest's macro-F1 on the
+                         # golden set drops below this.

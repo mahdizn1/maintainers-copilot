@@ -24,3 +24,7 @@ CLAUDE.md
 project-brief.md
 # Windows NTFS metadata that tags along when files are copied into WSL2.
 *:Zone.Identifier
+# Transient eval outputs — uploaded to MinIO at evals/{name}_{ts}.json,
+# never committed.
+eval_report.json
+classifier_eval_report.json
