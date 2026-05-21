@@ -266,6 +266,8 @@ async def test_classify_tool_routes_to_model_client(
 async def test_extract_entities_tool_routes_to_ner(
     chat_service, llm, model_client, session, user_id_a
 ):
+    """Bare call (no entity_types) hits /ner with entity_types=None,
+    which the server reads as 'use the default mixed-bag prompt'."""
     llm.generate_with_contents.side_effect = [
         _fake_tool_response([("extract_entities", {"text": "v3.2.1 npm fails"})]),
         _fake_text_response("found a version"),
@@ -282,6 +284,46 @@ async def test_extract_entities_tool_routes_to_ner(
     )
 
     model_client.ner.assert_awaited_once()
+    ner_req = model_client.ner.await_args.args[0]
+    assert ner_req.text == "v3.2.1 npm fails"
+    assert ner_req.entity_types is None
+
+
+async def test_extract_entities_tool_forwards_entity_types_from_llm(
+    chat_service, llm, model_client, session, user_id_a
+):
+    """The brain LLM picks WHAT entity types to extract. The chat service
+    must forward that list into NERRequest unmodified (filtered for
+    blanks). This is the dynamic-NER contract — the brain steers the
+    extractor, the extractor doesn't guess."""
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response([(
+            "extract_entities",
+            {
+                "text": "KeyError in DataFrame.groupby on empty frame",
+                "entity_types": ["error_code", "method_name", "", " "],
+            },
+        )]),
+        _fake_text_response("ok"),
+    ]
+    model_client.ner.return_value = NERResponse(
+        entities=[
+            ExtractedEntity(entity_type="error_code", value="KeyError"),
+            ExtractedEntity(entity_type="method_name", value="groupby"),
+        ]
+    )
+
+    await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="extract those",
+        session=session,
+    )
+
+    model_client.ner.assert_awaited_once()
+    ner_req = model_client.ner.await_args.args[0]
+    # Blank/whitespace entries are filtered; the real types flow through.
+    assert ner_req.entity_types == ["error_code", "method_name"]
 
 
 async def test_summarize_tool_routes_to_summarize(

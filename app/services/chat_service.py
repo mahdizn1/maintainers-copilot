@@ -130,16 +130,38 @@ def _build_tool_declarations() -> list[types.Tool]:
                 types.FunctionDeclaration(
                     name=TOOL_EXTRACT,
                     description=(
-                        "Pull structured entities (package_name, version, "
-                        "file_path, error_code, username, …) out of a wall "
-                        "of text. Use BEFORE calling `rag` when the question "
-                        "mentions specific identifiers worth filtering on — "
-                        "the entities are passed to `rag` to enable exact-"
-                        "match keyword recall over past issues."
+                        "Pull structured entities out of a wall of text. "
+                        "Use BEFORE calling `rag` when the question "
+                        "mentions specific identifiers worth keyword-"
+                        "filtering on — the extracted values feed "
+                        "`rag`'s sparse branch. You CHOOSE what to look "
+                        "for: pass `entity_types` (e.g. ['error_code', "
+                        "'function_name', 'method_name']) to direct the "
+                        "extractor at exactly the kinds of identifiers "
+                        "this question depends on. Omit `entity_types` "
+                        "for a generic mixed-bag extraction "
+                        "(package_name, version, file_path, error_code, "
+                        "username)."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
-                        properties={"text": str_param("Text to extract entities from.")},
+                        properties={
+                            "text": str_param(
+                                "Text to extract entities from."
+                            ),
+                            "entity_types": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(type=types.Type.STRING),
+                                description=(
+                                    "Optional list of entity types to "
+                                    "extract (e.g. ['error_code', "
+                                    "'function_name']). The model returns "
+                                    "ONLY entities matching these types. "
+                                    "Omit for the default mixed-bag "
+                                    "extraction."
+                                ),
+                            ),
+                        },
                         required=["text"],
                     ),
                 ),
@@ -461,7 +483,18 @@ class ChatService:
         return {"label": resp.label.value, "confidence": resp.confidence}
 
     async def _extract_entities_tool(self, args: dict) -> dict:
-        resp = await self._model_client.ner(NERRequest(text=args["text"]))
+        # `entity_types` is optional and may arrive as None, missing, or
+        # as a list with empty/whitespace entries. Filter to non-empty
+        # strings so the model_server doesn't get a junk list. An empty
+        # final list ≡ "no preference" → request without entity_types,
+        # letting /ner use its default mixed-bag prompt.
+        raw_types = args.get("entity_types") or []
+        entity_types = [
+            t for t in raw_types if isinstance(t, str) and t.strip()
+        ] or None
+        resp = await self._model_client.ner(
+            NERRequest(text=args["text"], entity_types=entity_types)
+        )
         return {"entities": [e.model_dump() for e in resp.entities]}
 
     async def _summarize_tool(self, args: dict) -> dict:
