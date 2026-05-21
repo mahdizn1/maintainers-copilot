@@ -10,6 +10,7 @@ Re-exports are flat so callers can write
 from app.domain.audit import AuditLogCreate, AuditLogRead
 from app.domain.auth import LoginRequest, RegisterRequest, Token
 from app.domain.chat import ChatRequest, ChatResponse, Message
+from app.domain.corpus import DocsCorpusRead, IssueCorpusRead
 from app.domain.enums import IssueLabel, MemoryType, UserRole
 from app.domain.inference import (
     ClassificationRequest,
@@ -36,7 +37,9 @@ __all__ = [
     "ChatResponse",
     "ClassificationRequest",
     "ClassificationResponse",
+    "DocsCorpusRead",
     "ExtractedEntity",
+    "IssueCorpusRead",
     "IssueLabel",
     "LoginRequest",
     "MemoryRead",

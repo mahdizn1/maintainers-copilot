@@ -137,11 +137,22 @@ script's idempotency means a partial run can be resumed cheaply.
 
 ---
 
-## Retrieval — `RAGService`
+## Retrieval — `RAGService` + `corpus_repo`
 
-[app/services/rag_service.py](../app/services/rag_service.py). One
-process-singleton. The orchestrator runs both branches in parallel via
-`asyncio.gather`.
+The retrieval stack is split per CLAUDE.md §2:
+
+* [app/repositories/corpus_repo.py](../app/repositories/corpus_repo.py)
+  owns every SQL statement. Three primitives:
+  `search_issues_dense`, `search_issues_sparse`, `search_docs_dense`.
+  Each returns domain models (`IssueCorpusRead` / `DocsCorpusRead`),
+  never ORM rows.
+* [app/services/rag_service.py](../app/services/rag_service.py)
+  orchestrates: calls the LLM for query rewrites, the embedder for
+  vectors, opens the concurrent sessions, awaits the repo via
+  `asyncio.gather`, and runs RRF in pure Python.
+
+One process-singleton service. The orchestrator runs both branches in
+parallel via `asyncio.gather`.
 
 ### Branch A — `IssueCorpus` hybrid
 
@@ -365,7 +376,9 @@ it never masks a metric pass.
 | Schema + ORM                  | [app/db/models.py](../app/db/models.py)                                         |
 | Schema migration              | [alembic/versions/09ed14877fc6_*.py](../alembic/versions/09ed14877fc6_add_rag_corpus_tables.py) |
 | Ingestion                     | [scripts/ingest_corpora.py](../scripts/ingest_corpora.py)                       |
-| Retrieval service             | [app/services/rag_service.py](../app/services/rag_service.py)                   |
+| Retrieval orchestration       | [app/services/rag_service.py](../app/services/rag_service.py)                   |
+| Retrieval SQL                 | [app/repositories/corpus_repo.py](../app/repositories/corpus_repo.py)           |
+| Corpus domain models          | [app/domain/corpus.py](../app/domain/corpus.py)                                 |
 | Embedder adapter              | [app/infra/embeddings.py](../app/infra/embeddings.py)                           |
 | Query rewriter (Branch B)     | `CopilotLLM.rewrite_to_documentation_queries` in [app/infra/llm_provider.py](../app/infra/llm_provider.py) |
 | Tool definition + dispatch    | [app/services/chat_service.py](../app/services/chat_service.py) (search the tool name) |

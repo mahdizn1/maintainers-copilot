@@ -170,67 +170,84 @@ def fake_llm():
 
 @pytest.fixture
 def fake_session_factory():
-    """A session factory whose sessions return per-query canned doc lists."""
-    canned: list[list] = []  # filled by individual tests
+    """Opaque session factory — repo functions are stubbed at the
+    module level so the session is never actually queried."""
 
     class _FakeSession:
         async def __aenter__(self):
             return self
         async def __aexit__(self, *_exc):
             return None
-        async def execute(self, _stmt):
-            # Each invocation pops one canned list.
-            rows = canned.pop(0) if canned else []
-            scalars = MagicMock()
-            scalars.return_value = rows
-            result = MagicMock()
-            result.scalars = scalars
-            return result
 
-    def _factory():
-        return _FakeSession()
-
-    return _factory, canned
+    return lambda: _FakeSession()
 
 
-async def test_docs_multiquery_dedupes_chunks(fake_embedder, fake_llm, fake_session_factory):
-    factory, canned = fake_session_factory
-    # Three chunks total — a appears in all three searches; b in one; c in one.
-    a = _doc(source_url="http://docs/a")
-    b = _doc(source_url="http://docs/b")
-    c = _doc(source_url="http://docs/c")
-    # 4 searches (the original query + 3 rewrites). The order of canned
-    # results must match the order asyncio.gather kicks off — that's
-    # the order of `embeddings`, which matches the order of `queries`.
-    canned.extend([[a, b], [a, c], [a], [a]])
+def _doc_read(source_url: str = "http://docs/x", chunk_id: int = 0, content: str = "c"):
+    """Build a DocsCorpusRead — the shape the repo returns."""
+    from app.domain.corpus import DocsCorpusRead
 
-    svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
+    return DocsCorpusRead(
+        id=uuid4(),
+        source_url=source_url,
+        chunk_id=chunk_id,
+        content=content,
+    )
+
+
+async def test_docs_multiquery_dedupes_chunks(
+    fake_embedder, fake_llm, fake_session_factory, monkeypatch
+):
+    """Stub `corpus_repo.search_docs_dense` directly so we test the
+    service's dedup logic, not the SQL layer."""
+    # Three chunks total — a appears in all 4 searches; b in one; c in one.
+    a = _doc_read(source_url="http://docs/a")
+    b = _doc_read(source_url="http://docs/b")
+    c = _doc_read(source_url="http://docs/c")
+    # 4 searches (original + 3 rewrites). Same call order as the
+    # service issues them, which mirrors the `embeddings` order.
+    canned_results = [[a, b], [a, c], [a], [a]]
+    call_count = {"n": 0}
+
+    async def _search(_session, *, embedding, limit):
+        n = call_count["n"]
+        call_count["n"] = n + 1
+        return canned_results[n]
+
+    monkeypatch.setattr(
+        "app.services.rag_service.corpus_repo.search_docs_dense", _search
+    )
+
+    svc = RAGService(
+        embedder=fake_embedder, llm=fake_llm, session_factory=fake_session_factory
+    )
     hits = await svc._search_docs_multiquery("what is a series?", session=None)
 
-    # 3 unique chunks survive after dedup.
     assert len(hits) == 3
-    # `a` must be first (showed up in all 4 lists, ranked first each time).
     assert hits[0].source_url == "http://docs/a"
-    # Each source URL appears at most once.
     urls = [h.source_url for h in hits]
     assert urls.count("http://docs/a") == 1
     assert urls.count("http://docs/b") == 1
     assert urls.count("http://docs/c") == 1
-    # Ranks are 1-indexed and contiguous.
     assert [h.rank for h in hits] == [1, 2, 3]
 
 
 async def test_docs_multiquery_degrades_when_rewriter_errors(
-    fake_embedder, fake_llm, fake_session_factory
+    fake_embedder, fake_llm, fake_session_factory, monkeypatch
 ):
-    factory, canned = fake_session_factory
     fake_llm.rewrite_to_documentation_queries.side_effect = UpstreamError("nope")
-    canned.append([_doc(source_url="http://docs/only-original-query")])
 
-    svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
+    async def _search(_session, *, embedding, limit):
+        return [_doc_read(source_url="http://docs/only-original-query")]
+
+    monkeypatch.setattr(
+        "app.services.rag_service.corpus_repo.search_docs_dense", _search
+    )
+
+    svc = RAGService(
+        embedder=fake_embedder, llm=fake_llm, session_factory=fake_session_factory
+    )
     hits = await svc._search_docs_multiquery("explain groupby", session=None)
 
-    # Rewriter dead → we still embed and search the original query once.
     fake_llm.rewrite_to_documentation_queries.assert_awaited_once()
     assert any(h.source_url == "http://docs/only-original-query" for h in hits)
 
@@ -241,11 +258,61 @@ async def test_retrieve_context_swallows_branch_failures(
     """A RAG outage must not take down the chat — return an empty
     RetrievalResult (markdown='', no hits) so the agent answers from
     its parametric knowledge."""
-    factory, _ = fake_session_factory
     fake_embedder.embed.side_effect = UpstreamError("embeddings down")
 
-    svc = RAGService(embedder=fake_embedder, llm=fake_llm, session_factory=factory)
+    svc = RAGService(
+        embedder=fake_embedder, llm=fake_llm, session_factory=fake_session_factory
+    )
     out = await svc.retrieve_context(query="anything")
     assert out.markdown == ""
     assert out.issue_hits == []
     assert out.docs_hits == []
+
+
+async def test_issues_hybrid_routes_to_corpus_repo(
+    fake_embedder, fake_llm, fake_session_factory, monkeypatch
+):
+    """Service composes the two repo functions; sparse runs ONLY when
+    the agent provided entities; RRF fuses both lists in pure Python."""
+    from app.domain.corpus import IssueCorpusRead
+    from uuid import UUID
+
+    def _issue(id_str: str, label: str = "bug") -> IssueCorpusRead:
+        return IssueCorpusRead(
+            id=UUID(id_str), issue_url=f"http://x/{id_str[:8]}",
+            label=label, content="c",
+        )
+
+    a = _issue("11111111-1111-1111-1111-111111111111")
+    b = _issue("22222222-2222-2222-2222-222222222222")
+    c = _issue("33333333-3333-3333-3333-333333333333")
+
+    dense_mock = AsyncMock(return_value=[a, b])
+    sparse_mock = AsyncMock(return_value=[c, a])
+    monkeypatch.setattr(
+        "app.services.rag_service.corpus_repo.search_issues_dense", dense_mock
+    )
+    monkeypatch.setattr(
+        "app.services.rag_service.corpus_repo.search_issues_sparse", sparse_mock
+    )
+
+    svc = RAGService(
+        embedder=fake_embedder, llm=fake_llm, session_factory=fake_session_factory
+    )
+
+    # Run 1: no entities → sparse NOT called, only dense.
+    await svc._search_issues_hybrid("q", session=None, extracted_entities=None)
+    dense_mock.assert_awaited()
+    sparse_mock.assert_not_awaited()
+    assert dense_mock.await_args.kwargs["limit"] == 10  # DENSE_TOP_K
+
+    # Run 2: entities → both called, fused via RRF.
+    dense_mock.reset_mock()
+    sparse_mock.reset_mock()
+    hits = await svc._search_issues_hybrid(
+        "q", session=None, extracted_entities=["KeyError"]
+    )
+    dense_mock.assert_awaited_once()
+    sparse_mock.assert_awaited_once()
+    # `a` is rank 1 in dense AND rank 2 in sparse → RRF puts it first.
+    assert hits[0].url == a.issue_url
