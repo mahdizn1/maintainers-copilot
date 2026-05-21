@@ -34,10 +34,13 @@ class _QueryRewriteResult(BaseModel):
 
 logger = structlog.get_logger(__name__)
 
-# Hard-coded per architecture decision: gemini-2.5-flash-lite is the
-# default model for the main ReAct loop. Any change here needs an ADR
-# entry in docs/DECISIONS.md.
-DEFAULT_MODEL: str = "gemini-2.5-flash-lite"
+# Hard-coded per architecture decision: gemini-2.5-flash is the brain
+# LLM for the main ReAct loop. The helper tools in `model_server`
+# (NER + summarizer) use gemini-2.5-flash-lite to keep their per-call
+# cost low; the brain pays for the bigger model because it has to make
+# the tool-orchestration decisions. Any change here needs an ADR entry
+# in docs/DECISIONS.md.
+DEFAULT_MODEL: str = "gemini-2.5-flash"
 
 # Prompts live in a version-controlled directory so changes show up in
 # diffs and code review.

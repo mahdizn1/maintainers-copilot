@@ -23,6 +23,12 @@ class ExtractedEntity(BaseModel):
 
 class NERRequest(BaseModel):
     text: str
+    # Optional caller-supplied entity types. When None, the model
+    # falls back to its default mixed-bag extraction (package_name,
+    # version, file_path, error_code, username). When set, the prompt
+    # narrows to ONLY these types — the brain LLM steers what to look
+    # for based on the question it's reasoning about.
+    entity_types: list[str] | None = None
 
 
 class NERResponse(BaseModel):
