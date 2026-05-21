@@ -45,9 +45,11 @@ services:
       - ./alembic.ini:/srv/alembic.ini
       - ./alembic:/srv/alembic
       # Mounted for one-off jobs run via `docker compose exec api ...`
-      # (alembic migrations, scripts/ingest_corpora.py, etc.).
+      # (alembic migrations, scripts/ingest_corpora.py, tests/evaluate_*.py).
       - ./scripts:/srv/scripts
       - ./data_ml:/srv/data_ml
+      - ./tests:/srv/tests
+      - ./eval_thresholds.yaml:/srv/eval_thresholds.yaml
 
   model_server:
     build: .

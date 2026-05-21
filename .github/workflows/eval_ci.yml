@@ -106,8 +106,14 @@ jobs:
         run: |
           python scripts/ingest_corpora.py --limit 10 --sleep-seconds 0
 
-      - name: Generate the golden set
+      - name: Generate the RAG golden set
         run: python scripts/generate_temp_golden.py --require-comments
 
       - name: Run RAG Evaluations
         run: python tests/evaluate_rag.py
+
+      - name: Generate the classifier golden set
+        run: python scripts/generate_classifier_golden.py
+
+      - name: Run Classifier Evaluations
+        run: python tests/evaluate_classifier.py
