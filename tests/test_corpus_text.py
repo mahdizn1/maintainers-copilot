@@ -34,6 +34,20 @@ def test_clean_whitespace_handles_lone_carriage_returns() -> None:
     assert "\r" not in corpus_text.clean_whitespace(raw)
 
 
+def test_clean_whitespace_collapses_blank_lines_that_hold_only_spaces() -> None:
+    """Regression — order-of-operations bug found in the DB audit:
+    blank lines containing only spaces would survive the
+    triple-newline collapse, then `_TRAILING_WS_RE` would strip the
+    spaces and produce a fresh `\\n\\n\\n+` run with nothing to
+    re-collapse it. ~1% of 988 ingested rows hit this."""
+    raw = "foo\n   \n   \n   \nbar"
+    out = corpus_text.clean_whitespace(raw)
+    assert out == "foo\n\nbar"
+    # Generalize: no 3+ blank-line runs of any kind should survive.
+    import re
+    assert not re.search(r"\n{3,}", out)
+
+
 # ---------------------------------------------------------------------------
 # clean_docs — Sphinx artifact stripping
 # ---------------------------------------------------------------------------
