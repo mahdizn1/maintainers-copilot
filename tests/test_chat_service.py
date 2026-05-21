@@ -11,6 +11,7 @@ decorator needed.
 """
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
@@ -125,8 +126,12 @@ def short_term():
 def rag():
     """Mock RAGService — default returns an empty corpus block so tests
     that don't care about RAG behave identically to before."""
+    from app.services.rag_service import RetrievalResult
+
     m = MagicMock()
-    m.retrieve_context = AsyncMock(return_value="")
+    m.retrieve_context = AsyncMock(
+        return_value=RetrievalResult(markdown="", issue_hits=[], docs_hits=[])
+    )
     return m
 
 
@@ -310,6 +315,8 @@ async def test_search_knowledge_base_routes_to_rag_service(
     """LLM asks for search_knowledge_base → RAGService.retrieve_context
     gets called and the returned Markdown block is wrapped as
     `{"context": ...}` for the LLM to read."""
+    from app.services.rag_service import IssueHit, RetrievalResult
+
     llm.generate_with_contents.side_effect = [
         _fake_tool_response(
             [("search_knowledge_base",
@@ -321,8 +328,10 @@ async def test_search_knowledge_base_routes_to_rag_service(
             "when the column is missing."
         ),
     ]
-    rag.retrieve_context.return_value = (
-        "### RELEVANT PAST ISSUES ###\n- https://example/1\n  Stuff."
+    rag.retrieve_context.return_value = RetrievalResult(
+        markdown="### RELEVANT PAST ISSUES ###\n- https://example/1\n  Stuff.",
+        issue_hits=[IssueHit(url="https://example/1", label="bug", content="Stuff.", rank=1)],
+        docs_hits=[],
     )
 
     out = await chat_service.process_message(
@@ -344,6 +353,8 @@ async def test_search_knowledge_base_strips_blank_entities(
 ):
     """The LLM may pass empty/None entries — filter them so the sparse
     branch doesn't run with garbage."""
+    from app.services.rag_service import RetrievalResult
+
     llm.generate_with_contents.side_effect = [
         _fake_tool_response(
             [("search_knowledge_base",
@@ -351,7 +362,7 @@ async def test_search_knowledge_base_strips_blank_entities(
         ),
         _fake_text_response("ok"),
     ]
-    rag.retrieve_context.return_value = ""
+    rag.retrieve_context.return_value = RetrievalResult(markdown="")
 
     await chat_service.process_message(
         user_id=user_id_a,
@@ -368,11 +379,13 @@ async def test_search_knowledge_base_with_no_entities_passes_none(
     chat_service, llm, rag, session, user_id_a
 ):
     """Omitted/empty entities → semantic-only (None passed to RAG)."""
+    from app.services.rag_service import RetrievalResult
+
     llm.generate_with_contents.side_effect = [
         _fake_tool_response([("search_knowledge_base", {"query": "groupby"})]),
         _fake_text_response("ok"),
     ]
-    rag.retrieve_context.return_value = ""
+    rag.retrieve_context.return_value = RetrievalResult(markdown="")
 
     await chat_service.process_message(
         user_id=user_id_a,
@@ -385,11 +398,93 @@ async def test_search_knowledge_base_with_no_entities_passes_none(
     assert call_kwargs["extracted_entities"] is None
 
 
+async def test_search_knowledge_base_snapshots_chunks_to_minio(
+    llm, model_client, short_term, rag, session, user_id_a
+):
+    """A successful RAG retrieval fires a snapshot upload to MinIO.
+
+    Fire-and-forget — we wait briefly for the background task to settle
+    before asserting on the call args.
+    """
+    from app.services.rag_service import IssueHit, RetrievalResult
+
+    minio = MagicMock()
+    minio.upload_json = MagicMock()
+    svc = ChatService(
+        llm=llm,
+        model_client=model_client,
+        short_term=short_term,
+        system_prompt="SYS",
+        rag=rag,
+        minio=minio,
+    )
+
+    rag.retrieve_context.return_value = RetrievalResult(
+        markdown="### RELEVANT PAST ISSUES ###\n- https://e/1\n  body",
+        issue_hits=[
+            IssueHit(url="https://e/1", label="bug", content="body", rank=1),
+        ],
+        docs_hits=[],
+    )
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response(
+            [("search_knowledge_base", {"query": "anything"})]
+        ),
+        _fake_text_response("done."),
+    ]
+
+    await svc.process_message(
+        user_id=user_id_a,
+        conversation_id="snap-conv-xyz",
+        user_message="?",
+        session=session,
+    )
+    # Drain any pending background tasks (the snapshot upload).
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    minio.upload_json.assert_called_once()
+    call_kwargs = minio.upload_json.call_args.kwargs
+    assert call_kwargs["bucket"] == "snapshots"
+    assert call_kwargs["key"].startswith("snap-conv-xyz_")
+    assert call_kwargs["key"].endswith(".json")
+    payload = call_kwargs["payload"]
+    assert payload["conversation_id"] == "snap-conv-xyz"
+    assert payload["user_query"] == "anything"
+    assert payload["issues"][0]["url"] == "https://e/1"
+
+
+async def test_search_knowledge_base_skips_snapshot_when_minio_absent(
+    chat_service, llm, rag, session, user_id_a
+):
+    """No MinIO injected → no snapshot, no crash."""
+    from app.services.rag_service import RetrievalResult
+
+    rag.retrieve_context.return_value = RetrievalResult(markdown="ctx")
+    llm.generate_with_contents.side_effect = [
+        _fake_tool_response([("search_knowledge_base", {"query": "x"})]),
+        _fake_text_response("done"),
+    ]
+
+    # chat_service fixture builds without minio — should still work.
+    out = await chat_service.process_message(
+        user_id=user_id_a,
+        conversation_id="c1",
+        user_message="?",
+        session=session,
+    )
+    assert out == "done"
+
+
 async def test_search_knowledge_base_empty_context_returns_note(
     chat_service, llm, rag, session, user_id_a
 ):
-    """When retrieve_context returns "" (no hits OR upstream outage),
-    the LLM sees an explicit `note` rather than just an empty string."""
+    """When retrieve_context returns empty markdown (no hits OR upstream
+    outage), the LLM sees an explicit `note` rather than just "" so it
+    knows the lookup ran but found nothing."""
+    from app.services.rag_service import RetrievalResult
+
     captured_responses: list = []
 
     async def _capture_then_text(*_args, **kwargs):
@@ -402,7 +497,7 @@ async def test_search_knowledge_base_empty_context_returns_note(
         return _fake_text_response("Sorry, no context.")
 
     llm.generate_with_contents.side_effect = _capture_then_text
-    rag.retrieve_context.return_value = ""
+    rag.retrieve_context.return_value = RetrievalResult(markdown="")
 
     out = await chat_service.process_message(
         user_id=user_id_a,

@@ -3,10 +3,10 @@ name: eval-ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, master]
 
 jobs:
-  evaluate:
+  unit-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,8 +22,92 @@ jobs:
           python -m pip install --upgrade pip
           pip install ".[dev]"
 
-      - name: Run unit tests (including redaction test)
+      - name: Run unit tests (redaction, security, chat, rag, etc.)
         run: pytest -q
 
-      - name: Run evaluation suite
-        run: python data_ml/scripts/evaluate.py
+  rag-evaluation:
+    # End-to-end RAG eval against a live Postgres + pgvector + MinIO.
+    # Runs after unit-tests so we don't burn embedding quota on a PR
+    # that's already broken at the unit level.
+    needs: unit-tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: copilot
+          POSTGRES_PASSWORD: copilot
+          POSTGRES_DB: copilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U copilot -d copilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+        # GHA `services:` can't pass `command:` directly; use the
+        # default entrypoint, which serves /data.
+
+    env:
+      # Override the docker-compose-internal hostnames with the CI
+      # service names. Postgres gets the localhost-host mapping;
+      # MinIO does too.
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+      MINIO_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      # Skip Vault entirely — eval doesn't need auth.
+      VAULT_ADDR: http://localhost:8200
+      VAULT_TOKEN: dev-root-token
+      REDIS_HOST: localhost
+      # GEMINI_API_KEY comes from GitHub Secrets so the eval can call
+      # both embeddings and the RAGAS judge LLM.
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      JWT_SECRET: ci-jwt-secret-not-used-by-eval-only-loads-settings
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (incl. eval extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev,eval]"
+
+      - name: Apply migrations
+        run: alembic upgrade head
+
+      - name: Ingest a tiny smoke corpus
+        # Only need a couple records for the eval gates to be meaningful
+        # — the FULL corpus ingest happens out-of-band, not on every PR.
+        run: |
+          python scripts/ingest_corpora.py --limit 10 --sleep-seconds 0
+
+      - name: Generate the golden set
+        run: python scripts/generate_temp_golden.py --require-comments
+
+      - name: Run RAG Evaluations
+        run: python tests/evaluate_rag.py

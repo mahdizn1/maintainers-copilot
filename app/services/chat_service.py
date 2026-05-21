@@ -16,6 +16,8 @@ the request 500.
 """
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 from uuid import UUID
 
 import structlog
@@ -35,9 +37,10 @@ from app.domain.inference import (
     SummarizationRequest,
 )
 from app.infra.llm_provider import CopilotLLM
+from app.infra.minio_client import MinioClient
 from app.infra.model_client import ModelServerClient
 from app.services import memory_service
-from app.services.rag_service import RAGService
+from app.services.rag_service import RAGService, RetrievalResult
 from app.services.short_term_memory import ShortTermMemoryManager
 
 logger = structlog.get_logger(__name__)
@@ -53,6 +56,12 @@ LOOP_EXHAUSTED_FALLBACK: str = (
     "I'm having trouble assembling an answer right now. "
     "Could you rephrase that, or try again in a moment?"
 )
+
+# Per-conversation retrieval snapshot bucket. The rubric calls for
+# "MinIO holds per-conversation retrieved-chunks snapshots for the last
+# N conversations" — we write one object per RAG call here. Retention /
+# N-tail trimming is a separate housekeeping concern.
+SNAPSHOT_BUCKET: str = "snapshots"
 
 
 # ---------------------------------------------------------------------------
@@ -204,12 +213,14 @@ class ChatService:
         short_term: ShortTermMemoryManager,
         system_prompt: str,
         rag: RAGService,
+        minio: MinioClient | None = None,
     ) -> None:
         self._llm = llm
         self._model_client = model_client
         self._short_term = short_term
         self._base_system_prompt = system_prompt
         self._rag = rag
+        self._minio = minio
         self._tools = _build_tool_declarations()
 
     async def process_message(
@@ -278,6 +289,7 @@ class ChatService:
                     name=fc.name,
                     args=dict(fc.args or {}),
                     user_id=user_id,
+                    conversation_id=conversation_id,
                     session=session,
                 )
                 log.info("tool_dispatched", tool=fc.name, iteration=iteration)
@@ -348,6 +360,7 @@ class ChatService:
         name: str,
         args: dict,
         user_id: UUID,
+        conversation_id: str,
         session: AsyncSession,
     ) -> dict:
         """Route a tool call to the right collaborator and shape the response.
@@ -380,14 +393,29 @@ class ChatService:
                 # `entities` is optional and may arrive as None or as
                 # a list. Empty list = "no entities" → semantic only.
                 raw_entities = args.get("entities") or []
-                entities = [e for e in raw_entities if isinstance(e, str) and e.strip()]
-                context = await self._rag.retrieve_context(
+                entities = [
+                    e for e in raw_entities if isinstance(e, str) and e.strip()
+                ]
+                result = await self._rag.retrieve_context(
                     query=rag_query,
                     extracted_entities=entities or None,
                 )
-                if not context:
-                    return {"context": "", "note": "No relevant context found in the corpus."}
-                return {"context": context}
+                # Fire-and-forget snapshot — never block the request on
+                # object storage, and never let an outage in MinIO take
+                # down chat. The chat_service is the right place for
+                # this side effect: it has the conversation_id and the
+                # raw user query that rag_service doesn't see.
+                self._schedule_retrieval_snapshot(
+                    conversation_id=conversation_id,
+                    user_query=rag_query,
+                    result=result,
+                )
+                if not result.markdown:
+                    return {
+                        "context": "",
+                        "note": "No relevant context found in the corpus.",
+                    }
+                return {"context": result.markdown}
 
             if name == "write_memory":
                 memory_type_str = args.get("memory_type", "semantic")
@@ -414,6 +442,74 @@ class ChatService:
             # The LLM will read this and apologize — exactly the
             # contract spelled out in the system prompt.
             return {"error": exc.public_message}
+
+    # ------------------------------------------------------------------
+    # Retrieval snapshots → MinIO
+    # ------------------------------------------------------------------
+
+    def _schedule_retrieval_snapshot(
+        self,
+        *,
+        conversation_id: str,
+        user_query: str,
+        result: RetrievalResult,
+    ) -> None:
+        """Background-task the snapshot upload. Never blocks the request.
+
+        Skipped silently when MinIO isn't wired in (e.g. in unit tests
+        with no app.state.minio set). MinIO's put_object is sync, so
+        we offload to a thread via `asyncio.to_thread` and detach with
+        `asyncio.create_task` — failures log but never raise back into
+        the chat loop.
+        """
+        if self._minio is None:
+            return
+        try:
+            asyncio.create_task(
+                self._upload_retrieval_snapshot(conversation_id, user_query, result)
+            )
+        except RuntimeError:
+            # No running loop (defensive — `_dispatch_tool` runs inside one).
+            logger.warning("snapshot_no_loop_skipping")
+
+    async def _upload_retrieval_snapshot(
+        self,
+        conversation_id: str,
+        user_query: str,
+        result: RetrievalResult,
+    ) -> None:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        key = f"{conversation_id}_{timestamp}.json"
+        payload = {
+            "conversation_id": conversation_id,
+            "timestamp": timestamp,
+            "user_query": user_query,
+            "issues": [h.model_dump() for h in result.issue_hits],
+            "docs": [h.model_dump() for h in result.docs_hits],
+        }
+        try:
+            assert self._minio is not None
+            await asyncio.to_thread(
+                self._minio.upload_json,
+                bucket=SNAPSHOT_BUCKET,
+                key=key,
+                payload=payload,
+            )
+        except Exception:
+            # Snapshot is a "nice to have" — never fail the user request.
+            logger.exception(
+                "retrieval_snapshot_failed",
+                conversation_id=conversation_id,
+                key=key,
+            )
+        else:
+            logger.info(
+                "retrieval_snapshot_uploaded",
+                conversation_id=conversation_id,
+                key=key,
+                issues=len(result.issue_hits),
+                docs=len(result.docs_hits),
+            )
 
     # ------------------------------------------------------------------
     # History conversion

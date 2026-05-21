@@ -1,0 +1,12 @@
+# RAG evaluation gates. Any calculated metric below its threshold fails
+# the CI build (`tests/evaluate_rag.py` exits with code 1).
+#
+# Tune these conservatively — once a gate trips, every PR is blocked
+# until either (a) the regression is fixed, or (b) the threshold is
+# lowered with an explanatory commit referencing an ADR.
+
+rag:
+  hit_at_5: 0.80         # expected_url in top-5 retrieved URLs
+  mrr_at_10: 0.60        # mean reciprocal rank in top-10
+  faithfulness: 0.75     # RAGAS — does the answer stay grounded in context?
+  answer_relevancy: 0.75 # RAGAS — does the answer actually address the question?
