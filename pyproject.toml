@@ -26,6 +26,8 @@ dependencies = [
     "structlog>=24.4",
     "pyjwt>=2.9",
     "bcrypt>=4.2",
+    # Drives the internal admin/inspector UI in chatbot/.
+    "streamlit>=1.39",
     # Pin to the same minor that the bundled joblib artifacts were trained on.
     # Mismatch raises `InconsistentVersionWarning` and risks subtle pickle drift.
     "scikit-learn~=1.6.1",
@@ -47,6 +49,11 @@ eval = [
     "ragas>=0.2,<0.3",
     "datasets>=2.20",
     "langchain-google-genai>=2.0",
+]
+# Tools used by humans to maintain the project (golden-set curation,
+# data inspection). Not needed at runtime, not needed in CI.
+curate = [
+    "claude-agent-sdk>=0.1",
 ]
 
 [tool.setuptools]
