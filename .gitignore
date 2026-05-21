@@ -28,3 +28,7 @@ project-brief.md
 # never committed.
 eval_report.json
 classifier_eval_report.json
+# Submission template — local-only worksheet for the grading portal.
+# The actual source of truth lives in docs/DECISIONS.md + the eval
+# reports + the model cards.
+submission.md
