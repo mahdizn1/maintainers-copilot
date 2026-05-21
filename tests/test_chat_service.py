@@ -306,22 +306,22 @@ async def test_summarize_tool_routes_to_summarize(
 
 
 # ---------------------------------------------------------------------------
-# search_knowledge_base — RAG-as-a-tool
+# rag — RAG-as-a-tool
 # ---------------------------------------------------------------------------
 
-async def test_search_knowledge_base_routes_to_rag_service(
+async def test_rag_routes_to_rag_service(
     chat_service, llm, rag, session, user_id_a
 ):
-    """LLM asks for search_knowledge_base → RAGService.retrieve_context
+    """LLM asks for rag → RAGService.retrieve_context
     gets called and the returned Markdown block is wrapped as
     `{"context": ...}` for the LLM to read."""
     from app.services.rag_service import IssueHit, RetrievalResult
 
     llm.generate_with_contents.side_effect = [
         _fake_tool_response(
-            [("search_knowledge_base",
+            [("rag",
               {"query": "groupby column missing",
-               "entities": ["KeyError", "groupby"]})]
+               "extracted_entities": ["KeyError", "groupby"]})]
         ),
         _fake_text_response(
             "Per the docs (groupby.rst), DataFrame.groupby raises KeyError "
@@ -348,7 +348,7 @@ async def test_search_knowledge_base_routes_to_rag_service(
     assert call_kwargs["extracted_entities"] == ["KeyError", "groupby"]
 
 
-async def test_search_knowledge_base_strips_blank_entities(
+async def test_rag_strips_blank_entities(
     chat_service, llm, rag, session, user_id_a
 ):
     """The LLM may pass empty/None entries — filter them so the sparse
@@ -357,8 +357,8 @@ async def test_search_knowledge_base_strips_blank_entities(
 
     llm.generate_with_contents.side_effect = [
         _fake_tool_response(
-            [("search_knowledge_base",
-              {"query": "groupby", "entities": ["", None, " ", "real"]})]
+            [("rag",
+              {"query": "groupby", "extracted_entities": ["", None, " ", "real"]})]
         ),
         _fake_text_response("ok"),
     ]
@@ -375,14 +375,14 @@ async def test_search_knowledge_base_strips_blank_entities(
     assert call_kwargs["extracted_entities"] == ["real"]
 
 
-async def test_search_knowledge_base_with_no_entities_passes_none(
+async def test_rag_with_no_entities_passes_none(
     chat_service, llm, rag, session, user_id_a
 ):
     """Omitted/empty entities → semantic-only (None passed to RAG)."""
     from app.services.rag_service import RetrievalResult
 
     llm.generate_with_contents.side_effect = [
-        _fake_tool_response([("search_knowledge_base", {"query": "groupby"})]),
+        _fake_tool_response([("rag", {"query": "groupby"})]),
         _fake_text_response("ok"),
     ]
     rag.retrieve_context.return_value = RetrievalResult(markdown="")
@@ -398,7 +398,7 @@ async def test_search_knowledge_base_with_no_entities_passes_none(
     assert call_kwargs["extracted_entities"] is None
 
 
-async def test_search_knowledge_base_snapshots_chunks_to_minio(
+async def test_rag_snapshots_chunks_to_minio(
     llm, model_client, short_term, rag, session, user_id_a
 ):
     """A successful RAG retrieval fires a snapshot upload to MinIO.
@@ -428,7 +428,7 @@ async def test_search_knowledge_base_snapshots_chunks_to_minio(
     )
     llm.generate_with_contents.side_effect = [
         _fake_tool_response(
-            [("search_knowledge_base", {"query": "anything"})]
+            [("rag", {"query": "anything"})]
         ),
         _fake_text_response("done."),
     ]
@@ -455,7 +455,7 @@ async def test_search_knowledge_base_snapshots_chunks_to_minio(
     assert payload["issues"][0]["url"] == "https://e/1"
 
 
-async def test_search_knowledge_base_skips_snapshot_when_minio_absent(
+async def test_rag_skips_snapshot_when_minio_absent(
     chat_service, llm, rag, session, user_id_a
 ):
     """No MinIO injected → no snapshot, no crash."""
@@ -463,7 +463,7 @@ async def test_search_knowledge_base_skips_snapshot_when_minio_absent(
 
     rag.retrieve_context.return_value = RetrievalResult(markdown="ctx")
     llm.generate_with_contents.side_effect = [
-        _fake_tool_response([("search_knowledge_base", {"query": "x"})]),
+        _fake_tool_response([("rag", {"query": "x"})]),
         _fake_text_response("done"),
     ]
 
@@ -477,7 +477,7 @@ async def test_search_knowledge_base_skips_snapshot_when_minio_absent(
     assert out == "done"
 
 
-async def test_search_knowledge_base_empty_context_returns_note(
+async def test_rag_empty_context_returns_note(
     chat_service, llm, rag, session, user_id_a
 ):
     """When retrieve_context returns empty markdown (no hits OR upstream
@@ -492,7 +492,7 @@ async def test_search_knowledge_base_empty_context_returns_note(
         # First call → tool request; subsequent → text.
         if len(captured_responses) == 1:
             return _fake_tool_response(
-                [("search_knowledge_base", {"query": "obscure"})]
+                [("rag", {"query": "obscure"})]
             )
         return _fake_text_response("Sorry, no context.")
 

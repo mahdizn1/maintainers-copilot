@@ -65,7 +65,10 @@ async def test_save_long_term_memory_calls_both_repos(
     audit_create.assert_awaited_once()
     # Audit row targets the memory id and uses the right action.
     audit_kwargs = audit_create.await_args.kwargs
-    assert audit_kwargs["actor"] == "system"
+    # Rubric: audit actor must be the *acting user*, not "system" — an
+    # admin must be able to trace every WRITE_MEMORY back to a real
+    # principal.
+    assert audit_kwargs["actor"] == str(user_id)
     assert audit_kwargs["action"] == "WRITE_MEMORY"
     assert audit_kwargs["target"] == str(out.id)
 
