@@ -21,7 +21,7 @@ import structlog
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import UpstreamError
+from app.core.exceptions import NotFoundError, UpstreamError
 from app.domain.widget import WidgetConfigCreate, WidgetConfigRead
 from app.repositories import audit_repo, widget_repo
 
@@ -68,3 +68,20 @@ async def list_user_widgets(
     user_id: UUID,
 ) -> list[WidgetConfigRead]:
     return await widget_repo.list_by_user(session, user_id=user_id)
+
+
+async def get_config(
+    session: AsyncSession, widget_id: UUID
+) -> WidgetConfigRead:
+    """Lookup used by the public embed surface.
+
+    Unlike `create_widget` / `list_user_widgets`, this path is
+    unauthenticated — the loader runs on third-party docs sites — so
+    we deliberately return only the row, not anything user-scoped.
+    `allowed_origins` becomes the CSP frame-ancestors directive; the
+    rest goes back as JSON to the React app.
+    """
+    config = await widget_repo.get_by_id(session, widget_id)
+    if config is None:
+        raise NotFoundError(f"Widget {widget_id} not found.")
+    return config

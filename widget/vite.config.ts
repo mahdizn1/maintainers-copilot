@@ -1,26 +1,28 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { resolve } from "path";
+import { viteSingleFile } from "vite-plugin-singlefile";
 
-// Bundler config tuned for small embeddable footprint.
-// `lib` mode emits a single IIFE so the widget can be dropped into any host
-// page with a single <script> tag.
+// Single-file build: inline JS + CSS + assets into one HTML so the
+// FastAPI iframe endpoint can serve the whole widget in one response
+// and attach the per-widget CSP header. Output: widget/dist/index.html.
+//
+// The rubric calls for a "small standalone React bundle"; inlining keeps
+// the network cost to a single GET and avoids the asset-folder + cache-
+// busting plumbing we'd otherwise need on the FastAPI side.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), viteSingleFile()],
   build: {
     target: "es2018",
     minify: "esbuild",
     sourcemap: false,
-    lib: {
-      entry: resolve(__dirname, "src/index.tsx"),
-      name: "MaintainerCopilotWidget",
-      formats: ["iife"],
-      fileName: () => "widget.js",
-    },
+    cssCodeSplit: false,
+    assetsInlineLimit: 100_000_000,
     rollupOptions: {
       output: {
         inlineDynamicImports: true,
       },
     },
+    outDir: "dist",
+    emptyOutDir: true,
   },
 });

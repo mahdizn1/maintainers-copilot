@@ -138,12 +138,31 @@ async def classify(req: ClassificationRequest) -> ClassificationResponse:
 
 @app.post("/ner", response_model=NERResponse)
 async def ner(req: NERRequest) -> NERResponse:
-    """Extract structured entities. Gemini is forced into NERResponse shape."""
+    """Extract structured entities. Gemini is forced into NERResponse shape.
+
+    The caller (brain LLM via the chat tool) can pass `entity_types` to
+    narrow what to look for — e.g. ["error_code", "function_name"]
+    when the question already implies a specific class of identifier
+    is relevant. When omitted, the prompt falls back to a default
+    mixed-bag list so a generic call still does something useful.
+    """
     client = _get_genai_client()
+    if req.entity_types:
+        types_clause = (
+            "Extract ONLY entities of the following types: "
+            + ", ".join(f"'{t}'" for t in req.entity_types)
+            + ". Use exactly those entity_type values in the output. "
+            "Skip anything not matching one of these types."
+        )
+    else:
+        types_clause = (
+            "Entity types should be concrete (e.g. 'package_name', "
+            "'version', 'file_path', 'error_code', 'username'). Skip "
+            "generic prose."
+        )
     prompt = (
         "Extract structured entities from the following text. "
-        "Entity types should be concrete (e.g. 'package_name', 'version', "
-        "'file_path', 'error_code', 'username'). Skip generic prose.\n\n"
+        f"{types_clause}\n\n"
         f"TEXT:\n{req.text}"
     )
     try:
@@ -169,7 +188,7 @@ async def ner(req: NERRequest) -> NERResponse:
 
 
 # ---------------------------------------------------------------------------
-# /summarize — Gemini 2.0 Flash.
+# /summarize — Gemini 2.5 Flash Lite.
 # ---------------------------------------------------------------------------
 
 @app.post("/summarize", response_model=SummarizationResponse)
@@ -185,8 +204,13 @@ async def summarize(req: SummarizationRequest) -> SummarizationResponse:
         f"THREAD:\n{req.issue_thread_text}"
     )
     try:
+        # Standardized on 2.5-flash-lite for both helper tools (NER +
+        # summarizer); the brain LLM uses the full 2.5-flash. Lite is
+        # ~$0.10/MTok in vs $0.30 for full Flash, and the prompt's
+        # tight word budget compensates for the smaller model's
+        # tendency to ramble.
         response = await client.aio.models.generate_content(
-            model="gemini-2.0-flash",
+            model="gemini-2.5-flash-lite",
             contents=prompt,
         )
     except Exception as exc:

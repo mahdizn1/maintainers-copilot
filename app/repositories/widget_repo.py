@@ -1,7 +1,7 @@
 """SQL for the `widget_configs` table.
 
 Repository layer: SQL only. The service owns the transaction and pairs
-this with an audit insert.
+this with an audit insert. Returns domain models, never ORM rows.
 """
 from __future__ import annotations
 
@@ -53,3 +53,15 @@ async def list_by_user(
     )
     result = await session.execute(stmt)
     return [WidgetConfigRead.model_validate(row) for row in result.scalars()]
+
+
+async def get_by_id(
+    session: AsyncSession, widget_id: UUID
+) -> WidgetConfigRead | None:
+    """Lookup by primary key. Used by the public `embed` router so the
+    widget JS can fetch its theme/greeting before the maintainer's
+    docs-site visitor opens the chat."""
+    stmt = select(WidgetConfig).where(WidgetConfig.id == widget_id)
+    result = await session.execute(stmt)
+    row = result.scalar_one_or_none()
+    return WidgetConfigRead.model_validate(row) if row is not None else None

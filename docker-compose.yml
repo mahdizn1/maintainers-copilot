@@ -50,6 +50,11 @@ services:
       - ./data_ml:/srv/data_ml
       - ./tests:/srv/tests
       - ./eval_thresholds.yaml:/srv/eval_thresholds.yaml
+      # Embed surface: the FastAPI `embed` router reads the built React
+      # bundle and the loader script off disk at request time. Mounted
+      # read-only — the container should never write here.
+      - ./widget:/srv/widget:ro
+      - ./host_app:/srv/host_app:ro
 
   model_server:
     build: .
